@@ -1,259 +1,128 @@
 # Safety and Policy
 
-The server enforces multiple layers of safety guardrails to prevent accidental data exposure, unbounded queries, and unintended modifications. These policies are applied automatically - tool functions do not need to implement them manually.
+## Threat Model
 
-For the complete list of tools affected by these policies, see [[Tool-Reference]]. For environment variable configuration, see [[Configuration]].
+The policy layer defends against four classes of accident: writes to dangerous tables that store credentials or key material, leakage of secret-shaped field values through read responses, runaway queries against large platform tables, and untrusted script paths escaping their allowed root. It does NOT defend against a malicious ServiceNow admin who has already configured their instance to expose sensitive data through normal APIs, nor against a malicious operator who holds `SERVICENOW_ENV=dev` credentials and deliberately points them at a production instance.
 
----
+## Denied Tables
 
-## Overview
+Eight tables are unconditionally blocked from all access - read or write:
 
-| Layer | Purpose |
-|---|---|
-| Table access control | Blocks access to security-sensitive tables |
-| Sensitive field masking | Masks password, token, and credential fields in responses |
-| Query safety | Enforces row limits and date-bounded filters on large tables |
-| Write gating | Blocks all write operations in production environments |
-| Input validation | Validates table names, field names, and sys_id formats |
-| Error handling | Catches all exceptions and returns serialized error envelopes |
-| Attachment safety | Enforces size limits on attachment transfers |
-
----
-
-## Table Access Control
-
-Eight security-sensitive tables are permanently blocked from all operations (read and write). Any attempt to query, describe, or write to these tables raises a `PolicyError`.
-
-### Denied Tables
-
-| Table | Reason |
+| Table | Rationale |
 |---|---|
 | `sys_user_has_password` | Password hashes |
-| `oauth_credential` | OAuth credentials |
-| `oauth_entity` | OAuth entity configuration |
-| `sys_certificate` | SSL/TLS certificates |
-| `sys_ssh_key` | SSH private keys |
+| `oauth_credential` | OAuth tokens |
+| `oauth_entity` | OAuth configuration secrets |
+| `sys_certificate` | TLS certificates and private keys |
+| `sys_ssh_key` | SSH key material |
 | `sys_credentials` | Stored credentials |
-| `discovery_credentials` | Discovery credentials |
-| `sys_user_token` | User authentication tokens |
+| `discovery_credentials` | Discovery/scan credentials |
+| `sys_user_token` | API tokens |
 
-These tables are blocked regardless of environment, tool package, or user role. There is no override mechanism.
-
-### How It Works
-
-The `check_table_access()` function is called before any ServiceNow API request. It compares the requested table name (lowercased) against the deny list and raises `PolicyError` if matched. The `@tool_handler` decorator catches this exception and returns a serialized error envelope - the tool never reaches the ServiceNow API.
-
----
+`check_table_access(table)` raises `PolicyError` when `table.lower()` appears in this set.
 
 ## Sensitive Field Masking
 
-Fields matching sensitive name patterns are automatically masked in all tool responses. The original values are never returned to the AI agent.
+Six case-insensitive regex patterns (matched via `re.search` against field names) identify sensitive fields:
 
-### Masked Patterns
+```
+password
+token
+secret
+credential
+api_key
+private_key
+```
 
-Six regex patterns (case-insensitive) trigger masking:
+Matched values are replaced with the constant `MASK_VALUE = "***MASKED***"`.
 
-| Pattern | Matches |
-|---|---|
-| `password` | Any field containing "password" (e.g., `user_password`, `password_hash`) |
-| `token` | Any field containing "token" (e.g., `access_token`, `token_value`) |
-| `secret` | Any field containing "secret" (e.g., `client_secret`, `secret_key`) |
-| `credential` | Any field containing "credential" (e.g., `credential_id`, `credentials`) |
-| `api_key` | Any field containing "api_key" (e.g., `rest_api_key`) |
-| `private_key` | Any field containing "private_key" (e.g., `ssh_private_key`) |
+Two masking paths exist:
 
-Masked fields display as `***MASKED***` in the response.
-
-### Audit Entry Masking
-
-Audit records (`sys_audit`) receive special treatment. In audit entries, the actual field name is stored in a metadata key (`fieldname` or `field`), while values are in `oldvalue`/`newvalue` (or `old_value`/`new_value`). The `mask_audit_entry()` function inspects the field name value and masks the corresponding value fields when it matches a sensitive pattern.
-
----
+- `mask_record(table, record)` dispatches on table name. For most tables it calls `mask_sensitive_fields`, which recurses into nested dicts and lists replacing values whose keys match a sensitive pattern.
+- For `sys_audit` rows, `mask_audit_entry(entry)` handles the indirect structure: the sensitive field name lives in the `fieldname`/`field` key, while actual data lives in `oldvalue`/`newvalue`/`old_value`/`new_value`. Standard field masking would miss these because the dict keys are generic.
 
 ## Query Safety
 
-Query safety prevents unbounded queries that could overload the ServiceNow instance or return excessive data.
+`enforce_query_safety(table, query, limit, settings)` applies three constraints in order:
 
-### Row Limits
+1. Denied-table check via `check_table_access`.
+2. Limit capping - the effective limit is floored at 1 and capped at `settings.max_row_limit` (default 100, configurable 1-10000).
+3. Large-table guard - tables in `large_table_names` (default: `syslog`, `sys_audit`, `sys_log_transaction`, `sys_email_log`) must carry a date-bounded filter on a recognized date field. Without one, `QuerySafetyError` is raised.
 
-- User-supplied `limit` parameters are capped at `MAX_ROW_LIMIT` (default: 100, configurable up to 10000)
-- When no limit is specified, `MAX_ROW_LIMIT` is used as the default
-- The limit is floored at 1 to prevent zero or negative values
-- Internal metadata queries use a separate `INTERNAL_QUERY_LIMIT` of 1000
+Returns `{"limit": effective_limit}`.
 
-### Large Table Protection
+`INTERNAL_QUERY_LIMIT = 1000` caps internal metadata fetches (schema lookups, choice loading) that are not user-facing.
 
-Tables listed in `LARGE_TABLE_NAMES_CSV` require date-bounded filters in their queries. The default large tables are:
+## Identifier Validation
 
-- `syslog`
-- `sys_audit`
-- `sys_log_transaction`
-- `sys_email_log`
+`validate_identifier(name)` enforces:
 
-When querying a large table, the query must contain a recognized date field with a comparison operator. Recognized date fields are:
-
-- `sys_created_on`
-- `sys_updated_on`
-- `opened_at`
-- `closed_at`
-- `sys_recorded_at`
-
-Accepted comparison operators include `>`, `>=`, `<`, `<=`, `BETWEEN`, and `javascript:gs.*Ago` functions (e.g., `gs.hoursAgo`, `gs.daysAgo`).
-
-If the query does not contain a date-bounded filter, a `QuerySafetyError` is raised with a descriptive message explaining the requirement.
-
-### Configuring Large Tables
-
-Override the default large table list via `LARGE_TABLE_NAMES_CSV`:
-
-```bash
-LARGE_TABLE_NAMES_CSV="syslog,sys_audit,sys_log_transaction,sys_email_log,my_custom_log_table"
+```
+^[a-z0-9_]+(\.[a-z0-9_]+)*$
 ```
 
----
+This permits dot-walked references like `change_request.number` while rejecting SQL injection fragments, encoded-query operators smuggled as names, path traversal, and uppercase characters. Every table and field name passes through this validator before reaching the HTTP client.
 
 ## Write Gating
 
-All write operations are blocked when the server is running in production mode. This is a deliberate safety guardrail with no override mechanism.
+Write control is function-based. There is no `WriteGatingError` exception class.
 
-### What Triggers Production Mode
+Four public functions:
 
-The `is_production` property returns `True` when `SERVICENOW_ENV` is set to `"prod"` or `"production"` (case-insensitive). Write operations are also blocked for any table on the denied tables list, regardless of environment.
+- `write_blocked_reason(table, settings) -> str | None` - checks in order: (1) denied table, (2) `settings.is_production`. Returns a human-readable reason or `None`.
+- `can_write(table, settings, override=False) -> bool` - `override=True` bypasses all checks; otherwise returns `write_blocked_reason(...) is None`.
+- `write_gate(table, settings, correlation_id) -> str | None` - calls `write_blocked_reason`; returns a serialized error envelope if blocked, `None` if allowed.
+- `production_write_blocked(settings, correlation_id) -> str | None` - environment-level gate for operations where the target table is unknown pre-fetch (e.g. attachment deletion must fetch metadata to learn the owning table).
 
-### What Gets Blocked
+The combined entry point `gate_write(table, settings, correlation_id)` chains `validate_identifier` then `check_table_access` then `write_gate` and never raises - it returns an error envelope string on any failure.
 
-When write gating is active, the following operations return an error envelope instead of executing:
+**In production (`servicenow_env` equals `prod` or `production`), ALL writes are blocked regardless of table.** The `write_blocked_reason` function returns `"Write operations are blocked in production environments"` whenever `settings.is_production` is true, and this check fires after the denied-table check but applies universally.
 
-- **Record operations** - `record_create`, `record_update`, `record_delete`, and their preview variants
-- **Artifact operations** - `artifact_create`, `artifact_update`
-- **Attachment operations** - `attachment_upload`, `attachment_delete`
-- **Domain write operations** - `incident_create`, `incident_update`, `incident_resolve`, `change_create`, `change_update`, `problem_create`, `problem_update`, `problem_root_cause`, `request_item_update`, `knowledge_create`, `knowledge_update`, `sc_order_now`, `sc_add_to_cart`, `sc_cart_submit`, `sc_cart_checkout`
+## Script-Path Hardening
 
-### What Still Works
+When `record_write` accepts a local file via `script_path`:
 
-All read operations work normally in production mode:
+1. `script_allowed_root` is resolved and confirmed as a directory before any user path is touched.
+2. The user path is resolved and must satisfy four conditions: it exists, it is a regular file, it resides within the allowed root, and it does not escape via symlinks.
+3. All four user-path rejections collapse to one opaque error: `"script_path is not readable or is outside the allowed root"`. This prevents path-existence probing.
+4. Configuration errors (root unset, root not accessible, root not a directory) and the size error remain verbose.
+5. Maximum file size: `MAX_SCRIPT_FILE_BYTES = 1_048_576` (1 MB).
+6. The outer payload cap `MAX_PAYLOAD_BYTES = 1 MiB` is enforced on the `data` parameter in `_validate_action_args` before any token creation; `parse_payload_json` enforces a tighter 256 KiB cap downstream as defence in depth.
+7. When the resolved target field has `internal_type == "xml"`, content is validated as well-formed XML via `xml.etree.ElementTree.fromstring` before the platform call. Malformed content yields a structured error.
 
-- Table schema description and querying
-- Record fetching and reference discovery
-- Attachment listing and downloading
-- Change intelligence (update set inspection, diffing, audit trails)
-- Debug and trace operations
-- Investigations and documentation generation
-- Workflow and flow analysis
-- Listing and fetching domain records (incidents, changes, etc.)
+## Script-Field Discovery
 
-### How It Works
+`DictionaryRegistry` resolves which fields on a table carry executable script or markup content. The algorithm:
 
-Write tool functions call `write_gate(table, settings, correlation_id)` before performing any mutation. If writes are blocked, the function returns a pre-formatted error envelope immediately - the ServiceNow API is never contacted. The `write_blocked_reason()` function checks two conditions:
-
-1. Is the table on the denied tables list?
-2. Is the environment set to production?
-
-If either condition is true, a human-readable reason string is returned.
-
----
-
-## Input Validation
-
-All table names, field names, and sys_id values are validated before use.
-
-### Identifier Validation
-
-Table and field names must match the pattern `^[a-z0-9_]+(\.[a-z0-9_]+)*$` - lowercase alphanumeric characters and underscores, with optional dot-walked segments (e.g., `change_request.number`, `child.sys_id`).
-
-Invalid identifiers raise a `ValueError` with a descriptive message. This prevents injection of malicious characters into ServiceNow API URLs and query parameters.
-
-### sys_id Validation
-
-sys_id values must be exactly 32 lowercase hexadecimal characters. Invalid sys_id values raise a `ValueError`.
-
-### Artifact Payload Validation
-
-The `artifact_create` and `artifact_update` tools validate their JSON payloads:
-
-- The payload must be a dictionary (not a list or primitive)
-- All dictionary keys are validated with `validate_identifier()` before submission
-- Artifact types are validated against the known `WRITABLE_ARTIFACT_TABLES` mapping
-
-### Script Path Security
-
-The `artifact_create` and `artifact_update` tools accept an optional `script_path` parameter for local script file injection:
-
-- The path is resolved via `Path.resolve(strict=True)` to prevent symlink and traversal attacks
-- When `SCRIPT_ALLOWED_ROOT` is configured, the resolved path must be under that root directory
-- Files are limited to 1 MB (`MAX_SCRIPT_FILE_BYTES = 1,048,576`)
-- Files are read as UTF-8
-
----
-
-## Error Handling
-
-Tool functions never raise exceptions to the MCP transport. All errors are caught and returned as serialized error envelopes.
-
-### The Error Boundary
-
-The `@tool_handler` decorator wraps every tool invocation in `safe_tool_call()`, which catches all exceptions:
-
-- `ForbiddenError` (HTTP 403 / ACL denials) - returned as `"Access denied by ServiceNow ACL: ..."` error envelope
-- All other exceptions - returned as error envelope with the exception message
-
-Both paths capture the exception to Sentry (when configured) for visibility.
-
-### Exception Hierarchy
-
-| Exception | HTTP Status | Trigger |
-|---|---|---|
-| `AuthError` | 401 | Invalid credentials |
-| `ForbiddenError` | 403 | Insufficient permissions (ServiceNow ACL) |
-| `NotFoundError` | 404 | Record or resource not found |
-| `ServerError` | 5xx | ServiceNow server error |
-| `PolicyError` | 403 | Denied table access |
-| `QuerySafetyError` | 403 | Unsafe query (missing date filter on large table) |
-| `ServiceNowMCPError` | 400+ | Other HTTP client errors |
-
-### Error Envelope Format
-
-Error responses use the same TOON-serialized envelope as success responses:
+1. Walks `sys_db_object.super_class` child-first, bounded at depth 8, with a cycle guard.
+2. Fetches active `sys_dictionary` rows for each table in the chain.
+3. Admits a field when its `internal_type` is in `UNAMBIGUOUS_SCRIPT_TYPES`:
 
 ```
-status: "error"
-correlation_id: "<uuid>"
-data: null
-error:
-  message: "<descriptive error message>"
+script, script_plain, script_server, script_client,
+email_script, html_script, html_template, css
 ```
 
----
+4. For ambiguous types (`html`, `xml`), admits the field only when `_parse_attributes` yields an exact token-boundary match for `tinymce_allow_all=true` or `html_sanitize=false`. The parser splits on commas, partitions on the first `=`, and lowercases both sides. Substring matches like `my_tinymce_allow_all=true` do not admit.
 
-## Attachment Safety
+5. Drops anything in `EXCLUDED_ELEMENTS`:
 
-Attachment transfers are limited to prevent excessive memory usage and transfer sizes.
+```
+translated_html, template_value, glide_var, json, conditions,
+condition_string, glide_action_list, variable_conditions,
+snapshot_template_value, variable_template_value
+```
 
-- **Maximum size:** 10 MB (`10 * 1024 * 1024` bytes)
-- **Upload format:** `content_base64` - base64-encoded file content
-- **Download format:** `content_base64` - base64-encoded file content returned in the response
-- **Write gating applies:** `attachment_upload` and `attachment_delete` are blocked in production mode
+Exclusion takes precedence over type check.
 
----
+## What the Policy Layer Does NOT Do
 
-## Summary of Protections
-
-| Protection | Always Active | Production Only |
-|---|---|---|
-| Denied table list (8 tables) | Yes | - |
-| Sensitive field masking (6 patterns) | Yes | - |
-| Row limit capping | Yes | - |
-| Large table date-bounded filter requirement | Yes | - |
-| Input validation (identifiers, sys_ids) | Yes | - |
-| Error envelope wrapping | Yes | - |
-| Attachment size limit (10 MB) | Yes | - |
-| Write operation blocking | - | Yes |
+- It does not emulate ServiceNow's ACL engine. If the platform returns a field to the configured user, the server shows it (unless the field name matches a sensitive pattern).
+- It does not perform row-level filtering beyond denied tables. The platform's own ACLs remain the final authority on record visibility.
+- It does not inspect field values for secrets - masking operates on field names only (except the `sys_audit` value-masking path where the field name is stored indirectly).
+- It does not rate-limit requests. A caller can issue many queries in rapid succession.
+- It does not validate that the ServiceNow instance URL actually points to the environment declared in `SERVICENOW_ENV`. An operator who sets `dev` while targeting a production instance bypasses the production write gate.
 
 ---
 
-## Next Steps
-
-- [[Configuration]] - Environment variables that control safety behavior (`SERVICENOW_ENV`, `MAX_ROW_LIMIT`, `LARGE_TABLE_NAMES_CSV`, `SCRIPT_ALLOWED_ROOT`)
-- [[Tool-Reference]] - Complete tool reference with write/read classification
-- [[Tool-Packages]] - Read-only packages for safe production exploration
-- [[Architecture]] - Server internals and error handling flow
+See also: [[Architecture]] for where policy checks fire in the request flow, [[Tool-Reference]] for per-tool write-gate behavior.

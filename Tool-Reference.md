@@ -1,323 +1,533 @@
 # Tool Reference
 
-Complete reference for all tools provided by the ServiceNow DevTools MCP server. Tools are organized into groups that can be selectively loaded via [[Tool-Packages]].
-
-All tools return responses in TOON format (not JSON) with a standardized envelope containing `correlation_id`, `status`, `data`, and optionally `pagination` and `warnings`. See [[Architecture]] for details on the response format.
-
-For security guardrails that apply across all tools, see [[Safety-and-Policy]].
+Canonical per-tool reference for all 14 MCP tools registered by the ServiceNow Platform MCP server. For package selection see [[Tool-Packages]]. For safety policy and write gating see [[Safety-and-Policy]].
 
 ---
 
-## Always-On Tool
+## Response Envelope
 
-The `list_tool_packages` tool is always available, regardless of which tool package is configured - even with `MCP_TOOL_PACKAGE="none"`.
+All tools except `list_tool_packages` return a JSON string produced by `format_response`. The envelope shape:
 
-| Tool | Description | Key Parameters |
-|---|---|---|
-| `list_tool_packages` | List available tool packages and their contents | - |
+```json
+{
+  "correlation_id": "<uuid4>",
+  "status": "success" | "error",
+  "data": <any>,
+  "error": {"message": "<str>"},
+  "pagination": {"offset": 0, "limit": 20, "total": 42},
+  "warnings": ["..."]
+}
+```
 
----
+- `correlation_id` is injected by the `@tool_handler` decorator. It is not a caller parameter - do not pass it.
+- `error` is present only when `status` is `"error"`. A string error is wrapped as `{"message": "<str>"}`.
+- `pagination` and `warnings` are present only when applicable.
 
-## Table (4 tools)
-
-Describe table schemas with enriched metadata, query records with encoded queries, compute aggregate statistics, and build structured queries. The `build_query` tool returns a reusable `query_token` that can be passed to other query-accepting tools.
-
-| Tool | Description | Key Parameters |
-|---|---|---|
-| `table_describe` | Describe a table's schema with enriched metadata from sys_db_object and sys_documentation | `table` |
-| `table_query` | Query records from a table using an encoded query | `table`, `query_token`, `fields`, `limit`, `offset`, `order_by`, `display_values` |
-| `table_aggregate` | Compute aggregate statistics (count, avg, min, max, sum) for a table | `table`, `query_token`, `group_by`, `avg_fields`, `min_fields`, `max_fields`, `sum_fields` |
-| `build_query` | Build a structured query from conditions and return a reusable query_token | `conditions` (JSON array) |
-
----
-
-## Record (3 tools)
-
-Fetch records by sys_id and explore referential relationships in both directions.
-
-| Tool | Description | Key Parameters |
-|---|---|---|
-| `record_get` | Fetch a single record by sys_id with optional field selection | `table`, `sys_id`, `fields`, `display_values` |
-| `rel_references_to` | Find all records that reference a given record (inbound references) | `table`, `sys_id` |
-| `rel_references_from` | Find all records that a given record references (outbound references) | `table`, `sys_id` |
+**Exception:** `list_tool_packages` is the only tool not wrapped by `@tool_handler`. It has no envelope, no `correlation_id`, and no error safety net.
 
 ---
 
-## Attachment (4 tools)
+## `list_tool_packages`
 
-List attachment metadata, fetch individual attachment records, and download attachment content as base64.
+List all registered packages and the tool groups in each.
 
-| Tool | Description | Key Parameters |
-|---|---|---|
-| `attachment_list` | List attachments for a table or record with filtering and pagination | `table_name`, `table_sys_id`, `file_name`, `limit`, `offset`, `order_by` |
-| `attachment_get` | Fetch a single attachment metadata record by sys_id | `sys_id` |
-| `attachment_download` | Download attachment content as base64 by sys_id | `sys_id` |
-| `attachment_download_by_name` | Download attachment content as base64 by table, record, and file name | `table_name`, `table_sys_id`, `file_name` |
+**Packages:** always loaded (regardless of `MCP_TOOL_PACKAGE`).
 
----
+| Name | Type | Required | Default | Description |
+|------|------|----------|---------|-------------|
+| _(none)_ | - | - | - | Takes no parameters |
 
-## Attachment Write (2 tools)
+Returns a raw JSON dump of the package registry - not the standard envelope.
 
-Upload attachments with base64-encoded content and delete attachments by sys_id. Write operations are subject to [[Safety-and-Policy|write gating]].
-
-| Tool | Description | Key Parameters |
-|---|---|---|
-| `attachment_upload` | Upload an attachment with base64-encoded content | `table_name`, `table_sys_id`, `file_name`, `content_base64`, `content_type`, `encryption_context`, `creation_time` |
-| `attachment_delete` | Delete an attachment by sys_id | `sys_id` |
+```json
+{"full": ["query","build_query","describe","record_read","record_write","attachment","investigate","resolve_choice","service_catalog","audit","flow"], "readonly": [...], "core_readonly": [...], "none": []}
+```
 
 ---
 
-## Metadata (4 tools)
+## `query`
 
-List and inspect platform artifacts (business rules, script includes, client scripts, etc.), find cross-references across script tables, and discover which automations write to a table.
+Read records, run aggregates, or fetch a single record from any ServiceNow table.
 
-| Tool | Description | Key Parameters |
-|---|---|---|
-| `meta_list_artifacts` | List platform artifacts of a given type with optional query filtering | `artifact_type`, `query_token`, `limit` |
-| `meta_get_artifact` | Fetch a single platform artifact by type and sys_id | `artifact_type`, `sys_id` |
-| `meta_find_references` | Find cross-references to a target across script tables | `target`, `limit` |
-| `meta_what_writes` | Find automations that write to a specific table and field | `table`, `field` |
+**Packages:** `full`, `readonly`, `core_readonly`.
 
----
+| Name | Type | Required | Default | Description |
+|------|------|----------|---------|-------------|
+| `table` | str | yes | - | Table name |
+| `sys_id` | str | no | - | Fetch one record by sys_id |
+| `encoded_query` | str | no | - | ServiceNow encoded query string |
+| `fields` | str | no | - | Comma-separated field projection |
+| `limit` | int | no | `20` | Max rows (capped by `MAX_ROW_LIMIT`) |
+| `offset` | int | no | `0` | Pagination offset |
+| `order_by` | str | no | - | Field name; prefix `-` for descending |
+| `display_values` | bool | no | `False` | Return display values for reference/choice fields |
+| `aggregate` | str | no | - | Aggregation spec (e.g. `count,avg:duration`) |
+| `group_by` | str | no | - | Group aggregate results by field |
+| `resolve_labels` | str | no | - | `field=label` pairs resolved via ChoiceRegistry |
 
-## Artifact Write (2 tools)
+**Modes:** Three mutually exclusive modes resolved before table validation:
 
-Create and update platform artifacts (business rules, script includes, client scripts, etc.) with optional local script file injection via `script_path`. Write operations are subject to [[Safety-and-Policy|write gating]].
+1. **sys_id mode** - `sys_id` set: single-record fetch.
+2. **Aggregate mode** - `aggregate` set (with optional `group_by`): Stats API.
+3. **Query mode** - neither: paginated record list.
 
-| Tool | Description | Key Parameters |
-|---|---|---|
-| `artifact_create` | Create a new platform artifact with optional local script file | `artifact_type`, `data`, `script_path` |
-| `artifact_update` | Update an existing platform artifact with optional local script file | `artifact_type`, `sys_id`, `changes`, `script_path` |
+**Mutex rules** (each returns a validation error):
 
----
+- `sys_id` + `aggregate`: `"Cannot combine sys_id with aggregate; sys_id mode fetches a single record."`
+- `sys_id` + `group_by`: `"Cannot combine sys_id with group_by; sys_id mode fetches a single record."`
+- `group_by` without `aggregate`: `"group_by requires aggregate to be set (aggregate mode only)."`
 
-## Change Intelligence (4 tools)
+**Example:**
 
-Inspect update sets, diff artifact versions, view audit trails, and generate release notes.
-
-| Tool | Description | Key Parameters |
-|---|---|---|
-| `changes_updateset_inspect` | Inspect an update set and list its customer updates | `update_set_id` |
-| `changes_diff_artifact` | Diff an artifact's current version against its update set version | `table`, `sys_id` |
-| `changes_last_touched` | View the audit trail of recent changes to a record | `table`, `sys_id`, `limit` |
-| `changes_release_notes` | Generate release notes from an update set's contents | `update_set_id`, `format` |
-
----
-
-## Debug and Trace (6 tools)
-
-Build event timelines, inspect flow executions, trace email delivery, check integration health, inspect import sets, and trace field-level mutations.
-
-| Tool | Description | Key Parameters |
-|---|---|---|
-| `debug_trace` | Build an event timeline for a record from system logs | `record_sys_id`, `table`, `minutes` |
-| `debug_flow_execution` | Inspect a flow execution context and its action outputs | `context_id` |
-| `debug_email_trace` | Trace email delivery for a record | `record_sys_id` |
-| `debug_integration_health` | Check integration health by inspecting ECC queue errors | `kind`, `hours` |
-| `debug_importset_run` | Inspect an import set run and its row-level results | `import_set_sys_id` |
-| `debug_field_mutation_story` | Trace field-level mutations from sys_audit | `table`, `sys_id`, `field`, `limit` |
+```json
+{"table": "incident", "encoded_query": "priority=1^state=2", "limit": 5, "order_by": "-sys_created_on"}
+```
 
 ---
 
-## Record Write (7 tools)
+## `describe`
 
-Create, update, and delete records directly or via a preview-then-apply confirmation pattern. The preview tools return a `preview_token` that can be passed to `record_apply` for confirmation. Write operations are subject to [[Safety-and-Policy|write gating]].
+Return field metadata for a table, or list its script-bearing fields.
 
-| Tool | Description | Key Parameters |
-|---|---|---|
-| `record_create` | Create a record directly (no preview) | `table`, `data` |
-| `record_preview_create` | Preview a record creation and return a preview_token | `table`, `data` |
-| `record_update` | Update a record directly (no preview) | `table`, `sys_id`, `changes` |
-| `record_preview_update` | Preview a record update and return a preview_token | `table`, `sys_id`, `changes` |
-| `record_delete` | Delete a record directly (no preview) | `table`, `sys_id` |
-| `record_preview_delete` | Preview a record deletion and return a preview_token | `table`, `sys_id` |
-| `record_apply` | Apply a previously previewed operation using its preview_token | `preview_token` |
+**Packages:** `full`, `readonly`, `core_readonly`.
 
----
+| Name | Type | Required | Default | Description |
+|------|------|----------|---------|-------------|
+| `table` | str | yes | - | Table name |
+| `fields` | str | no | - | Comma-separated field filter (bare mode only) |
+| `verbose` | bool | no | `False` | Full sys_dictionary rows minus noise fields |
+| `include_docs` | bool | no | `False` | Attach sys_documentation entries |
+| `action` | str | no | `""` | Only valid value: `"list_script_fields"` |
 
-## Investigations (2 tools)
+**Bare mode** (default, `action` omitted or empty) is the standard field-metadata flow. It requires `table`. Returns `data.fields` (slim field metadata list), `data.field_count`, and optional `data.documentation`. Error when `table` is missing: `"table is required when action is not set."`.
 
-Run automated investigations and explain individual findings. Seven investigation modules are available: `stale_automations`, `deprecated_apis`, `table_health`, `acl_conflicts`, `error_analysis`, `slow_transactions`, and `performance_bottlenecks`.
+**`action="list_script_fields"`** walks the `super_class` chain and returns script-bearing fields with inheritance info. Returns `data.script_fields` and `data.chain`.
 
-| Tool | Description | Key Parameters |
-|---|---|---|
-| `investigate_run` | Run an automated investigation module with parameters | `investigation`, `params` |
-| `investigate_explain` | Explain a specific finding from an investigation result | `investigation`, `element_id` |
+**Unknown action error:** `"Unknown describe action '<value>'. Valid actions: ['list_script_fields']."`
 
----
+Common mistake: callers pass `action="fields"` or `action="table"` expecting field metadata. Both are wrong. To get field metadata, omit `action` entirely.
 
-## Documentation (4 tools)
+**Example:**
 
-Generate automation maps, artifact summaries with dependency analysis, test scenario suggestions, and code review findings.
-
-| Tool | Description | Key Parameters |
-|---|---|---|
-| `docs_logic_map` | Generate an automation map for a table (business rules, client scripts, etc.) | `table` |
-| `docs_artifact_summary` | Generate a summary of a platform artifact with dependency analysis | `artifact_type`, `sys_id` |
-| `docs_test_scenarios` | Generate test scenario suggestions for a platform artifact | `artifact_type`, `sys_id` |
-| `docs_review_notes` | Generate code review findings for a platform artifact | `artifact_type`, `sys_id` |
+```json
+{"table": "sys_script", "action": "list_script_fields"}
+```
 
 ---
 
-## Workflow Analysis (5 tools)
+## `record_read`
 
-List workflow contexts for a record, map workflow structures, inspect execution status, view activity details, and list workflow versions.
+Fetch a single record by sys_id or name, with script-field discovery.
 
-| Tool | Description | Key Parameters |
-|---|---|---|
-| `workflow_contexts` | List workflow contexts for a record | `record_sys_id`, `table`, `state`, `limit` |
-| `workflow_map` | Map the structure of a workflow version (activities and transitions) | `workflow_version_sys_id` |
-| `workflow_status` | Inspect execution status of a workflow context | `context_sys_id` |
-| `workflow_activity_detail` | View details of a specific workflow activity | `activity_sys_id` |
-| `workflow_version_list` | List workflow versions with optional filtering | `table`, `active_only`, `limit` |
+**Packages:** `full`, `readonly`.
 
----
+| Name | Type | Required | Default | Description |
+|------|------|----------|---------|-------------|
+| `table` | str | yes | - | Table name |
+| `sys_id` | str | no | - | Record sys_id |
+| `name` | str | no | - | Resolve via `name=<value>` query |
 
-## Flow Designer (8 tools)
+**Cross-parameter constraints:** Exactly one of `sys_id` or `name` must be supplied.
 
-List, inspect, and map Flow Designer flows. View action details, execution history, published snapshots, and analyze legacy workflows for migration readiness.
+- Both: `"Provide exactly one of sys_id or name, not both."`
+- Neither: `"Provide exactly one of sys_id or name."`
+- Ambiguous name: `"Ambiguous name='<value>' on table '<table>': multiple records match."`
+- Not found: `"No record found with name='<value>' on table '<table>'."`
 
-| Tool | Description | Key Parameters |
-|---|---|---|
-| `flow_list` | List Flow Designer flows with filtering | `table`, `flow_type`, `status`, `active_only`, `limit` |
-| `flow_get` | Fetch a Flow Designer flow by sys_id | `flow_sys_id` |
-| `flow_map` | Map the structure of a flow (trigger, actions, conditions) | `flow_sys_id` |
-| `flow_action_detail` | View details of a specific flow action instance | `action_instance_sys_id` |
-| `flow_execution_list` | List flow executions with filtering | `flow_sys_id`, `source_record`, `state`, `limit` |
-| `flow_execution_detail` | View detailed execution results for a flow context | `context_id` |
-| `flow_snapshot_list` | List published snapshots (versions) of a flow | `flow_sys_id`, `limit` |
-| `workflow_migration_analysis` | Analyze a legacy workflow version for Flow Designer migration readiness | `workflow_version_sys_id` |
+**Returns:** `data.record` (masked), `data.script_fields` (list from DictionaryRegistry).
+
+**Example:**
+
+```json
+{"table": "sys_script_include", "name": "TableUtils"}
+```
 
 ---
 
-## Incident Management (6 tools)
+## `record_write`
 
-Full incident lifecycle: list, fetch, create, update, resolve, and add comments or work notes. State and priority parameters accept human-readable labels (e.g., "open", "high") which are automatically resolved to ServiceNow values via the ChoiceRegistry.
+Create, update, or delete a record. **Default is `preview=True`** - the call validates and stores the payload, returning a single-use token. Direct commit requires `preview=False`.
 
-| Tool | Description | Key Parameters |
-|---|---|---|
-| `incident_list` | List incidents with filtering by state, priority, assignment | `state`, `priority`, `assigned_to`, `assignment_group`, `fields`, `limit` |
-| `incident_get` | Fetch a single incident by number | `number` |
-| `incident_create` | Create a new incident | `short_description`, `urgency`, `impact`, `priority`, `description`, `caller_id`, `assignment_group`, `assigned_to`, `category`, `subcategory` |
-| `incident_update` | Update an existing incident | `number`, `short_description`, `urgency`, `impact`, `priority`, `state`, `description`, `assignment_group`, `assigned_to`, `category`, `subcategory` |
-| `incident_resolve` | Resolve an incident with close code and notes | `number`, `close_code`, `close_notes` |
-| `incident_add_comment` | Add a comment or work note to an incident | `number`, `comment`, `work_note` |
+**Packages:** `full`.
 
----
+| Name | Type | Required | Default | Description |
+|------|------|----------|---------|-------------|
+| `action` | str | yes | - | `create`, `update`, or `delete` |
+| `table` | str | yes | - | Target table |
+| `sys_id` | str | update/delete | - | Record sys_id |
+| `data` | str | create/update | - | JSON string of field values (max 1 MiB) |
+| `script_path` | str | no | - | Absolute path to a local script file (max 1 MB, UTF-8) |
+| `script_field` | str | no | - | Override target field for script_path content |
+| `preview` | bool | no | `True` | When true, returns a preview token instead of committing |
 
-## Change Management (6 tools)
+**Per-action requirements:**
 
-Manage change requests: list, fetch, create, update, view associated tasks, and add comments or work notes.
+| Action | Required | Forbidden |
+|--------|----------|-----------|
+| `create` | `table`, `data` | `sys_id` |
+| `update` | `table`, `sys_id`, `data` | - |
+| `delete` | `table`, `sys_id` | `data` |
 
-| Tool | Description | Key Parameters |
-|---|---|---|
-| `change_list` | List change requests with filtering by state, type, risk, assignment | `state`, `type`, `risk`, `assignment_group`, `fields`, `limit` |
-| `change_get` | Fetch a single change request by number | `number` |
-| `change_create` | Create a new change request | `short_description`, `description`, `type`, `risk`, `assignment_group`, `start_date`, `end_date` |
-| `change_update` | Update an existing change request | `number`, `short_description`, `description`, `type`, `risk`, `assignment_group`, `state` |
-| `change_tasks` | List tasks associated with a change request | `number` |
-| `change_add_comment` | Add a comment or work note to a change request | `number`, `comment`, `work_note` |
+**Cross-parameter constraints:**
 
----
+- `script_field` without `script_path`: `"script_field requires script_path to be set."`
+- `data` exceeds 1 MiB: `"payload exceeds maximum allowed size of 1 MiB"`
+- Unknown action: `"Unknown action '<value>'. Valid actions: ['create', 'delete', 'update']."`
 
-## Problem Management (5 tools)
+**Preview flow:** Response includes `data.preview_token` (TTL 300s, single-use). Pass it to `record_apply` to commit. Updates include a diff of old vs. new values.
 
-Problem lifecycle: list, fetch, create, update, and document root cause analysis.
+**Script path errors:**
 
-| Tool | Description | Key Parameters |
-|---|---|---|
-| `problem_list` | List problems with filtering by state, priority, assignment | `state`, `priority`, `assigned_to`, `assignment_group`, `fields`, `limit` |
-| `problem_get` | Fetch a single problem by number | `number` |
-| `problem_create` | Create a new problem | `short_description`, `urgency`, `impact`, `priority`, `description`, `assigned_to`, `assignment_group`, `category`, `subcategory` |
-| `problem_update` | Update an existing problem | `number`, `short_description`, `urgency`, `impact`, `priority`, `state`, `description`, `assigned_to`, `assignment_group`, `category`, `subcategory` |
-| `problem_root_cause` | Document root cause analysis for a problem | `number`, `cause_notes`, `fix` |
+- Opaque rejection (not found, outside root, symlink, not regular file): `"script_path is not readable or is outside the allowed root"`
+- Config missing: `"script_allowed_root must be configured when using script_path"`
+- XML validation failure: `"XML content is not well-formed: <detail>"`
 
----
+**Example:**
 
-## CMDB (5 tools)
-
-Browse configuration items, inspect relationships, list CI classes, and check CMDB health by operational status.
-
-| Tool | Description | Key Parameters |
-|---|---|---|
-| `cmdb_list` | List configuration items with filtering by class and operational status | `ci_class`, `operational_status`, `fields`, `limit` |
-| `cmdb_get` | Fetch a single CI by name or sys_id | `name_or_sys_id`, `ci_class` |
-| `cmdb_relationships` | Inspect CI relationships (parent, child, upstream, downstream) | `name_or_sys_id`, `direction`, `ci_class` |
-| `cmdb_classes` | List available CI classes | `limit` |
-| `cmdb_health` | Check CMDB health by analyzing operational status distribution | `ci_class` |
+```json
+{"action": "update", "table": "sys_script_include", "sys_id": "abc123...", "data": "{\"active\": \"true\"}", "preview": false}
+```
 
 ---
 
-## Request Management (5 tools)
+## `record_apply`
 
-Manage service requests and requested items (RITMs): list, fetch, view items, and update request items.
+Commit a previously previewed write operation.
 
-| Tool | Description | Key Parameters |
-|---|---|---|
-| `request_list` | List service requests with filtering | `state`, `requested_for`, `assignment_group`, `fields`, `limit` |
-| `request_get` | Fetch a single service request by number | `number` |
-| `request_items` | List requested items (RITMs) for a service request | `number`, `fields`, `limit` |
-| `request_item_get` | Fetch a single requested item by number | `number` |
-| `request_item_update` | Update a requested item | `number`, `state`, `assignment_group`, `assigned_to` |
+**Packages:** `full`.
 
----
+| Name | Type | Required | Default | Description |
+|------|------|----------|---------|-------------|
+| `preview_token` | str | yes | - | Token from `record_write` preview response |
 
-## Knowledge Management (5 tools)
+The parameter is `preview_token`, not `token`.
 
-Search, read, create, and update knowledge articles and submit feedback or ratings.
+**Notable errors:**
 
-| Tool | Description | Key Parameters |
-|---|---|---|
-| `knowledge_search` | Search knowledge articles by query text | `query`, `workflow_state`, `fields`, `limit` |
-| `knowledge_get` | Fetch a single knowledge article by number or sys_id | `number_or_sys_id` |
-| `knowledge_create` | Create a new knowledge article | `short_description`, `text`, `kb_knowledge_base`, `kb_category`, `workflow_state` |
-| `knowledge_update` | Update an existing knowledge article | `number_or_sys_id`, `short_description`, `text`, `workflow_state`, `kb_knowledge_base`, `kb_category` |
-| `knowledge_feedback` | Submit feedback or a rating for a knowledge article | `number_or_sys_id`, `rating`, `comment` |
+- Invalid or expired: `"Invalid or expired preview token"`
+- Unknown payload action: `"Unknown preview action: '<action>'"`
 
----
+Re-runs `check_table_access` and `write_gate` as defense in depth before committing.
 
-## Service Catalog (12 tools)
+**Example:**
 
-Browse catalogs, categories, and items. View item variables, order items directly, manage cart contents, and checkout.
-
-| Tool | Description | Key Parameters |
-|---|---|---|
-| `sc_catalogs_list` | List available service catalogs | `limit`, `text` |
-| `sc_catalog_get` | Fetch a single catalog by sys_id | `sys_id` |
-| `sc_categories_list` | List categories in a catalog | `catalog_sys_id`, `limit`, `offset`, `top_level_only` |
-| `sc_category_get` | Fetch a single category by sys_id | `sys_id` |
-| `sc_items_list` | List catalog items with filtering | `limit`, `offset`, `text`, `catalog`, `category` |
-| `sc_item_get` | Fetch a single catalog item by sys_id | `sys_id` |
-| `sc_item_variables` | List variables (form fields) for a catalog item | `sys_id` |
-| `sc_order_now` | Order a catalog item directly (bypasses cart) | `item_sys_id`, `variables` |
-| `sc_add_to_cart` | Add a catalog item to the cart | `item_sys_id`, `variables` |
-| `sc_cart_get` | View current cart contents | - |
-| `sc_cart_submit` | Submit the current cart as a request | - |
-| `sc_cart_checkout` | Checkout the current cart (two-step ordering) | - |
+```json
+{"preview_token": "a1b2c3d4-e5f6-7890-abcd-ef1234567890"}
+```
 
 ---
 
-## Testing (7 tools)
+## `attachment`
 
-> **Note:** The testing group is disabled in the `full` package. To use these tools, configure a custom package that includes `testing` (e.g., `MCP_TOOL_PACKAGE="full,testing"` or `MCP_TOOL_PACKAGE="table,record,testing"`).
+Read attachment metadata and content. This is the read-only half; writes use `attachment_write`.
 
-Automated Test Framework (ATF) tools for listing, running, and analyzing tests and test suites.
+**Packages:** `full`, `readonly`, `core_readonly`.
 
-| Tool | Description | Key Parameters |
-|---|---|---|
-| `atf_list_tests` | List ATF tests with optional query filtering | `query_token`, `limit`, `fields` |
-| `atf_get_test` | Fetch a single ATF test by sys_id | `test_id` |
-| `atf_list_suites` | List ATF test suites with optional query filtering | `query_token`, `limit` |
-| `atf_get_results` | Fetch test or suite execution results | `test_id`, `suite_id`, `limit` |
-| `atf_run_test` | Run an ATF test with optional polling for results | `test_id`, `poll`, `poll_interval`, `max_poll_duration` |
-| `atf_run_suite` | Run an ATF test suite with optional polling for results | `suite_id`, `poll`, `poll_interval`, `max_poll_duration` |
-| `atf_test_health` | Analyze test or suite execution health over time | `test_id`, `suite_id`, `days`, `limit` |
+| Name | Type | Required | Default | Description |
+|------|------|----------|---------|-------------|
+| `action` | str | yes | - | `list`, `get`, `download`, or `download_by_name` |
+| `sys_id` | str | get/download | - | Attachment sys_id |
+| `table` | str | list/download_by_name | - | Parent table name |
+| `table_sys_id` | str | list/download_by_name | - | Parent record sys_id |
+| `file_name` | str | download_by_name | - | Attachment file name |
+
+**Per-action requirements:**
+
+| Action | Required params | Purpose |
+|--------|----------------|---------|
+| `list` | `table`, `table_sys_id` | List attachments for a parent record |
+| `get` | `sys_id` | Get metadata for one attachment |
+| `download` | `sys_id` | Download content (base64 in `data.content_base64`) |
+| `download_by_name` | `table`, `table_sys_id`, `file_name` | Resolve by name then download |
+
+**Notable errors:**
+
+- Unknown action: `"Unknown action '<value>'. Valid actions: ['download', 'download_by_name', 'get', 'list']."`
+- Not found (download_by_name): `"Attachment '<file_name>' was not found for table '<table>' and record '<table_sys_id>'"`
+
+**Example:**
+
+```json
+{"action": "download", "sys_id": "abc123def456..."}
+```
 
 ---
 
-## Next Steps
+## `attachment_write`
 
-- [[Tool-Packages]] - Choose the right tool package for your workflow
-- [[Safety-and-Policy]] - Security guardrails, table deny list, write gating
-- [[Configuration]] - Environment variables and settings reference
-- [[Architecture]] - Server internals and data flow patterns
+Upload or delete attachments. Disjoint action enum from `attachment` (read). Write-gated in production.
+
+**Packages:** `full`, `readonly`, `core_readonly` (write actions blocked at runtime by `write_gate` in production).
+
+| Name | Type | Required | Default | Description |
+|------|------|----------|---------|-------------|
+| `action` | str | yes | - | `upload` or `delete` |
+| `table` | str | upload | - | Parent table name |
+| `table_sys_id` | str | upload | - | Parent record sys_id |
+| `file_name` | str | upload | - | File name for the attachment |
+| `content_base64` | str | upload | - | Base64-encoded file content |
+| `content_type` | str | no | `"application/octet-stream"` | MIME type |
+| `sys_id` | str | delete | - | Attachment sys_id to delete |
+
+**Per-action requirements:**
+
+| Action | Required params | Purpose |
+|--------|----------------|---------|
+| `upload` | `table`, `table_sys_id`, `file_name`, `content_base64` | Attach file to a record (max 10 MB decoded) |
+| `delete` | `sys_id` | Delete an attachment |
+
+**Notable errors:**
+
+- Size exceeded: `"Attachment <operation> size <N> bytes exceeds the maximum supported size of 10485760 bytes"`
+- Bad base64: `"Invalid base64 content"`
+
+**Example:**
+
+```json
+{"action": "upload", "table": "incident", "table_sys_id": "abc123...", "file_name": "notes.txt", "content_base64": "SGVsbG8gV29ybGQ="}
+```
+
+---
+
+## `investigate`
+
+Run predefined investigation playbooks, explain findings, or discover available investigations.
+
+**Packages:** `full`, `readonly`.
+
+| Name | Type | Required | Default | Description |
+|------|------|----------|---------|-------------|
+| `action` | str | yes | - | `run`, `explain`, or `describe` |
+| `name` | str | run/describe | - | Investigation name |
+| `params` | str | no | `"{}"` | JSON string of run parameters |
+| `element_id` | str | explain | - | `table:sys_id` identifier of a finding |
+
+The investigation identifier parameter is `name`, not `investigation`.
+
+**Per-action requirements:**
+
+| Action | Required params | Purpose |
+|--------|----------------|---------|
+| `run` | `name` | Execute a named investigation |
+| `explain` | `element_id` | Explain a finding (trial-dispatches across all modules) |
+| `describe` | _(optional `name`)_ | List all investigations, or describe one by name |
+
+**Available investigations:** `acl_conflicts`, `deprecated_apis`, `error_analysis`, `performance_bottlenecks`, `slow_transactions`, `stale_automations`, `table_health`.
+
+**Notable errors:**
+
+- Unknown action: `"Unknown action '<value>'. Expected one of: ['describe', 'explain', 'run']."`
+- Unknown investigation: `"Unknown investigation '<name>'. Available: <comma-separated list>"`
+- Bad element_id: `"element_id must be in 'table:sys_id' format"`
+
+**Example:**
+
+```json
+{"action": "run", "name": "stale_automations", "params": "{\"stale_days\": 60, \"limit\": 10}"}
+```
+
+---
+
+## `resolve_choice`
+
+Map a human-readable choice label to its platform value, or list all choices for a field.
+
+**Packages:** `full`, `readonly`.
+
+| Name | Type | Required | Default | Description |
+|------|------|----------|---------|-------------|
+| `table` | str | yes | - | Table name |
+| `field` | str | yes | - | Field name |
+| `label` | str | no | `""` | Label to resolve; empty returns the full mapping |
+
+When `label` is empty, returns `data.choices` (full `{label: value}` map). When set, returns `data.value`.
+
+**Notable errors:**
+
+- Registry unavailable: `"ChoiceRegistry not configured."`
+- Unresolved warning: `"resolve_choice: '<field>=<label>' did not resolve via ChoiceRegistry; returning the label verbatim as the value."`
+
+**Example:**
+
+```json
+{"table": "incident", "field": "state", "label": "in_progress"}
+```
+
+---
+
+## `service_catalog`
+
+Service Catalog operations - browse catalogs, items, and place orders.
+
+**Packages:** `full`.
+
+| Name | Type | Required | Default | Description |
+|------|------|----------|---------|-------------|
+| `action` | str | yes | - | See action table below |
+| `sys_id` | str | varies | - | Catalog/category/item sys_id |
+| `item_sys_id` | str | order_now/add_to_cart | - | Item to order |
+| `catalog_sys_id` | str | categories_list | - | Parent catalog |
+| `catalog` | str | no | - | Filter items_list by catalog |
+| `category` | str | no | - | Filter items_list by category |
+| `text` | str | no | - | Search text |
+| `variables` | str | no | - | JSON object of form variables |
+| `limit` | int | no | `20` | Max results |
+| `offset` | int | no | `0` | Pagination offset |
+| `top_level_only` | bool | no | `False` | Top-level categories only |
+
+**Actions:**
+
+| Action | Required params | Write-gated |
+|--------|----------------|-------------|
+| `catalogs_list` | - | no |
+| `catalog_get` | `sys_id` | no |
+| `categories_list` | `catalog_sys_id` | no |
+| `category_get` | `sys_id` | no |
+| `items_list` | - | no |
+| `item_get` | `sys_id` | no |
+| `item_variables` | `sys_id` | no |
+| `order_now` | `item_sys_id` | yes (`sc_req_item`) |
+| `add_to_cart` | `item_sys_id` | yes (`sc_cart_item`) |
+| `cart_get` | - | no |
+| `cart_submit` | - | yes (`sc_request`) |
+| `cart_checkout` | - | yes (`sc_request`) |
+
+**Notable errors:**
+
+- Unknown action: `"Unknown action '<value>'. Valid actions: [<sorted list>]."`
+
+**Example:**
+
+```json
+{"action": "item_get", "sys_id": "abc123def456..."}
+```
+
+---
+
+## `build_query`
+
+Stateless helper that builds a ServiceNow encoded query string from structured conditions. Pass the result to `query`.
+
+**Packages:** `full` only.
+
+| Name | Type | Required | Default | Description |
+|------|------|----------|---------|-------------|
+| `conditions` | str | yes | - | JSON array of condition objects (max 256 KiB) |
+
+Each condition object requires `operator` (str) and `field` (str, except for `new_query`). Additional keys vary by operator family.
+
+**Operator families:**
+
+- Unary: `is_empty`, `is_not_empty`, `anything`, `empty_string`, `val_changes`
+- Binary: `equals`, `not_equals`, `greater_than`, `contains`, `starts_with`, `like`, etc.
+- Time: `hours_ago`, `minutes_ago`, `days_ago`, `older_than_days`
+- List: `in_list`, `not_in_list`
+- Field comparison: `gt_field`, `lt_field`, `same_as`, `not_same_as`, etc.
+- OR: `or_equals`, `or_starts_with`
+- Special: `between`, `datepart`, `new_query`, `rl_query`, `order_by`
+
+**Notable errors:**
+
+- Size exceeded: `"conditions exceeds maximum size of 262144 bytes"`
+- Bad JSON: `"Invalid JSON: <detail>"`
+- Not array: `"conditions must be a JSON array"`
+- Bad element: `"conditions[<idx>] must be a JSON object, got <type>"`
+
+**Returns:** `data.query` - the encoded query string.
+
+**Example:**
+
+```json
+{"conditions": "[{\"operator\": \"equals\", \"field\": \"priority\", \"value\": \"1\"}, {\"operator\": \"order_by\", \"field\": \"sys_created_on\", \"descending\": true}]"}
+```
+
+---
+
+## `audit`
+
+Inspect audit configuration and retrieve audit trail history. Read-only.
+
+**Packages:** `full`, `readonly`.
+
+| Name | Type | Required | Default | Description |
+|------|------|----------|---------|-------------|
+| `action` | str | yes | - | `check_field`, `check_fields`, `check_table`, `history`, or `describe` |
+| `table` | str | most actions | - | Table name |
+| `field` | str | check_field | - | Field name |
+| `fields_csv` | str | check_fields | - | Comma-separated fields (max 50) |
+| `sys_id` | str | history | - | Record sys_id |
+| `since` | str | no | - | `YYYY-MM-DD` cutoff (overrides window_days) |
+| `window_days` | int | no | `0` (uses default 90) | Audit window in days |
+| `limit` | int | no | `0` (uses max_row_limit) | Row cap for history |
+
+**Per-action requirements:**
+
+| Action | Required params | Purpose |
+|--------|----------------|---------|
+| `check_field` | `table`, `field` | Resolve audit verdict for one (table, field) pair |
+| `check_fields` | `table`, `fields_csv` | Batch verdict (max 50 fields per call) |
+| `check_table` | `table` | Table-level posture + field overrides |
+| `history` | `table`, `sys_id` | Masked audit trail (date-bounded) |
+| `describe` | - | Return action registry |
+
+**Verdict values:** `audited`, `not_audited_field_flag`, `not_audited_table_flag`, `audited_but_inactive`, `inconclusive`.
+
+**Notable errors:**
+
+- Empty fields_csv: `"fields_csv must list at least one field."`
+- Too many fields: `"At most 50 fields per check_fields call (got <N>)."`
+
+`sys_audit` is one of the largest platform tables. The default 90-day window exists for performance - widen with care.
+
+**Example:**
+
+```json
+{"action": "check_field", "table": "incident", "field": "state"}
+```
+
+---
+
+## `flow`
+
+Read-only Flow Designer inspection.
+
+**Packages:** `full`, `readonly`.
+
+| Name | Type | Required | Default | Description |
+|------|------|----------|---------|-------------|
+| `action` | str | yes | - | `inspect`, `find_by_table`, `decode_values`, `list_triggers`, or `describe` |
+| `sys_id` | str | inspect | - | Flow sys_id (mutually exclusive with `name`) |
+| `name` | str | inspect | - | Flow name (mutually exclusive with `sys_id`) |
+| `value` | str | decode_values | - | gzip+base64+JSON blob to decode |
+| `table` | str | find_by_table | - | Target table |
+| `trigger_type` | str | no | - | Filter for list_triggers |
+| `active` | str | no | - | Must be `""`, `"true"`, or `"false"` |
+| `limit` | int | no | `0` (default 100) | Row cap for list_triggers |
+
+**Per-action requirements:**
+
+| Action | Required params | Purpose |
+|--------|----------------|---------|
+| `inspect` | exactly one of `sys_id` or `name` | Full flow assembly: header, triggers, I/O, canvas tree, snapshot drift |
+| `find_by_table` | `table` | Find flows with record triggers on a table |
+| `decode_values` | `value` | Stateless decode of a V2 values blob |
+| `list_triggers` | _(all optional)_ | List V1+V2 triggers with optional filters |
+| `describe` | - | Return action registry |
+
+**`active` parameter constraint:** Must be `""`, `"true"`, or `"false"`. Any other value: `"'active' must be 'true', 'false', or '' (got '<value>')."`
+
+**Notable errors (inspect):**
+
+- Both sys_id and name: `"Provide exactly one of sys_id or name (not both)."`
+- Neither: `"Either sys_id or name is required."`
+- Name ambiguous: `"Name '<name>' is ambiguous (<N> flows match); pass sys_id instead."`
+- Not found by name: `"No flow found with name '<name>'."`
+- Not found by sys_id: `"Flow <sys_id> not found."`
+
+**Deliberately excluded:** `/api/now/processflow/*` endpoints (undocumented) and `sys_hub_flow_snapshot` (opaque compiled cache).
+
+**Example:**
+
+```json
+{"action": "inspect", "name": "My Incident Flow"}
+```

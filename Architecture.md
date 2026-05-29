@@ -1,74 +1,32 @@
 # Architecture
 
-Deep technical architecture of the `servicenow-devtools-mcp` server - an async Python MCP server for ServiceNow platform introspection, change intelligence, debugging, investigations, and documentation generation.
+How the servicenow-platform-mcp server is built, from process shape down to the moving parts inside a single tool call.
 
-## Overview
+## High-Level Shape
 
-The server is built on:
+The server is a Python 3.12+ async process that speaks the Model Context Protocol over stdio. It is built on FastMCP, uses httpx for all ServiceNow HTTP traffic, and ships as a src-layout package (`src/servicenow_mcp/`). The console entry point is `servicenow_mcp.server:main`.
 
-- **FastMCP** - MCP server framework providing tool registration and transport handling
-- **httpx** - Async HTTP client for ServiceNow REST API communication
-- **pydantic-settings** - Configuration management via environment variables
-- **TOON format** - Serialization format optimized for LLM consumption (not raw JSON)
-- **sentry-sdk** - Error tracking for invisible child-process environments
-
-Communication happens over **stdio transport** - the server runs as a child process of an AI agent, meaning the user never sees stdout/stderr directly.
-
-See also: [[Development]] for setup and tooling, [[Telemetry]] for observability.
+There is no HTTP listener, no multi-tenant routing, and no background scheduling. The MCP client (an AI assistant runtime) launches the process and owns its lifecycle. All I/O is cooperative async on a single thread.
 
 ## Server Bootstrap
 
-The server entry point is `server.py`, which exposes two functions: `create_mcp_server()` (factory) and `main()` (runner).
+`create_mcp_server()` in `server.py` assembles the runtime in this order:
 
-### `create_mcp_server()` Factory
+1. `Settings()` - loads configuration from environment variables via pydantic-settings (`.env` then `.env.local`).
+2. `create_auth(settings)` - returns a `BasicAuthProvider`.
+3. `setup_sentry(settings)` - initializes the Sentry SDK (no-op when DSN is empty or the SDK is missing).
+4. Sets Sentry server context (instance hostname, environment, production flag, tool package).
+5. `FastMCP("servicenow-platform-mcp")` - creates the protocol server instance.
+6. Creates shared registries: `ChoiceRegistry(settings, auth_provider)` and `DictionaryRegistry(settings, auth_provider)`.
+7. `attach_servicenow_state(mcp, settings, auth_provider, choices, dictionary)` - injects shared state onto the MCP instance.
+8. Registers the `list_tool_packages` tool inline (see below).
+9. Resolves the active package via `get_package(settings.mcp_tool_package)`, then for each group calls `importlib.import_module` and invokes the module's `register_tools`.
 
-This function performs a strict initialization sequence:
+`main()` runs `mcp.run(transport="stdio")` in a try/finally that calls `shutdown_sentry()` on exit.
 
-1. **Create Settings** - `Settings()` loads configuration from environment variables via pydantic-settings (reads `.env` and `.env.local` files)
-2. **Create auth provider** - `create_auth(settings)` returns a `BasicAuthProvider` for ServiceNow API authentication
-3. **Initialize Sentry** - `setup_sentry(settings)` activates error tracking when a DSN is configured
-4. **Set server context** - Attaches instance hostname, environment, production flag, and tool package to Sentry scope
-5. **Create FastMCP instance** - `FastMCP("servicenow-dev-debug")`
-6. **Create shared state** - `QueryTokenStore()` for query token management, `ChoiceRegistry(settings, auth_provider)` for choice label resolution
-7. **Attach state to FastMCP** - `attach_servicenow_state()` stores all shared objects on the FastMCP instance via typed helpers in `mcp_state.py`
-8. **Register `list_tool_packages`** - Always-on tool that returns all available tool packages
-9. **Load tool groups** - Loops through the active package's tool groups, dynamically importing each module via `importlib.import_module()` and calling its `register_tools()` function
-10. **Domain module detection** - Modules with group names prefixed `domain_` receive an additional `choices=choices` keyword argument
+## Tool Registration
 
-### `main()` Runner
-
-```python
-def main() -> None:
-    mcp = create_mcp_server()
-    try:
-        mcp.run(transport="stdio")
-    finally:
-        shutdown_sentry()
-```
-
-The `finally` block ensures Sentry flushes pending events even if the server crashes.
-
-## Tool Registration Pattern
-
-Each tool group lives in its own module under `tools/` (or `tools/domains/` for ITSM domain tools). Every module exports a `register_tools()` function.
-
-### Standard Tools
-
-```python
-def register_tools(mcp: FastMCP, settings: Settings, auth_provider: BasicAuthProvider) -> None:
-    @mcp.tool()
-    @tool_handler
-    async def my_tool(param: str, correlation_id: str = "") -> str:
-        validate_identifier(param)
-        check_table_access(param)
-        async with ServiceNowClient(settings, auth_provider) as client:
-            result = await client.some_method(param)
-        return format_response(data=result, correlation_id=correlation_id)
-```
-
-### Domain Tools
-
-Domain modules receive an additional `choices` parameter for label-to-value resolution:
+Every tool group module exports a `register_tools` function with this exact signature:
 
 ```python
 def register_tools(
@@ -76,294 +34,118 @@ def register_tools(
     settings: Settings,
     auth_provider: BasicAuthProvider,
     choices: ChoiceRegistry | None = None,
+    dictionary: DictionaryRegistry | None = None,
 ) -> None:
-    @mcp.tool()
-    @tool_handler
-    async def incident_list(state: str = "", correlation_id: str = "") -> str:
-        if state and choices:
-            state = await choices.resolve("incident", "state", state)
-        ...
+    ...
 ```
 
-### 21 Tool Group Modules
+Inside, each tool is defined as a closure decorated with `@mcp.tool()` then `@tool_handler`:
 
-| Group Name | Module Path | Type |
-|---|---|---|
-| `table` | `tools.table` | Standard |
-| `record` | `tools.record` | Standard |
-| `attachment` | `tools.attachment` | Standard |
-| `record_write` | `tools.record_write` | Standard |
-| `attachment_write` | `tools.attachment_write` | Standard |
-| `testing` | `tools.testing` | Standard (disabled in `full`) |
-| `metadata` | `tools.metadata` | Standard |
-| `artifact_write` | `tools.artifact_write` | Standard |
-| `changes` | `tools.changes` | Standard |
-| `debug` | `tools.debug` | Standard |
-| `investigations` | `tools.investigations` | Standard |
-| `documentation` | `tools.documentation` | Standard |
-| `workflow` | `tools.workflow` | Standard |
-| `flow_designer` | `tools.flow_designer` | Standard |
-| `domain_incident` | `tools.domains.incident` | Domain |
-| `domain_change` | `tools.domains.change` | Domain |
-| `domain_cmdb` | `tools.domains.cmdb` | Domain |
-| `domain_problem` | `tools.domains.problem` | Domain |
-| `domain_request` | `tools.domains.request` | Domain |
-| `domain_knowledge` | `tools.domains.knowledge` | Domain |
-| `domain_service_catalog` | `tools.domains.service_catalog` | Domain |
+```python
+@mcp.tool()
+@tool_handler
+async def my_tool(param: str, correlation_id: str = "") -> str:
+    validate_identifier(param)
+    check_table_access(param)
+    async with ServiceNowClient(settings, auth_provider) as client:
+        result = await client.some_method(param)
+    return format_response(data=result, correlation_id=correlation_id)
+```
+
+The one exception is `list_tool_packages`, registered directly in `server.py` as a bare closure. It returns `serialize(list_packages())` with no `@tool_handler` wrapper, no `correlation_id`, and no error envelope. It is the only tool that is not wrapped by `@tool_handler`.
 
 ## The `@tool_handler` Decorator
 
-Located in `decorators.py`, this is the central pattern - every tool function uses it. The decorator stacks as `@mcp.tool()` (outer) then `@tool_handler` (inner).
+Defined in `decorators.py`, this decorator is the central safety and observability layer:
 
-### What It Does
+1. **Injects `correlation_id`** - generates a UUID4 via `generate_correlation_id()` and passes it as a keyword argument to the wrapped function.
+2. **Hides `correlation_id` from the schema** - overrides `__signature__` and deletes `__wrapped__` so FastMCP does not expose it to callers.
+3. **Attaches Sentry telemetry** - sets tags (`tool.name`, `tool.correlation_id`) and a context blob with tool name, correlation ID, and redacted arguments. Sensitive argument keys are replaced wholesale with `"***REDACTED***"` before transmission (see [[Telemetry]] for the full key list).
+4. **Wraps execution in `safe_tool_call()`** which catches exceptions in this order:
 
-1. **Auto-generates `correlation_id`** - Calls `generate_correlation_id()` which returns a UUID4 string
-2. **Sets Sentry tags** - `tool.name` and `tool.correlation_id` for filtering in the Sentry UI
-3. **Sets Sentry context** - Structured `"tool"` context with name, correlation_id, and sanitized args (excluding `correlation_id` itself from the args dict)
-4. **Wraps in `safe_tool_call()`** - Error handling boundary that catches exceptions and returns serialized error envelopes
-5. **Hides `correlation_id` from schema** - Overrides `__signature__` to remove the `correlation_id` parameter so FastMCP does not expose it in the tool schema
-6. **Deletes `__wrapped__`** - Removes the attribute set by `functools.wraps` so that `inspect.signature()` uses the overridden `__signature__` instead of following `__wrapped__` back to the original function
+| Caught | Envelope behavior |
+|---|---|
+| `ACLError` | Verbose message |
+| `ForbiddenError` | Verbose message |
+| `ServiceNowMCPError` (all subclasses) | Verbose `str(e)` |
+| `ValueError` | Verbose `str(e)` |
+| Generic `Exception` | Opaque `"Internal error (correlation_id=...)"` - full detail goes to `logger.exception` and Sentry |
 
-### How `correlation_id` Flows
+Tool functions never raise to the MCP layer.
 
-```
-MCP Client calls tool (no correlation_id)
-  -> @tool_handler generates UUID4
-    -> Sets Sentry tags and context
-    -> Injects correlation_id as kwarg to original function
-    -> Original function uses it in format_response()
-    -> Response envelope includes correlation_id for tracing
-```
+## Response Envelope
 
-## Error Handling Flow
+Every tool (except `list_tool_packages`) returns a serialized JSON string built by `format_response()` in `utils.py`:
 
-### Exception Hierarchy
-
-```
-ServiceNowMCPError(Exception)       # Root - has status_code attribute
-    |-- AuthError                    # HTTP 401
-    |-- ForbiddenError               # HTTP 403
-    |-- NotFoundError                # HTTP 404
-    |-- ServerError                  # HTTP 5xx
-    |-- PolicyError                  # HTTP 403 (policy violations)
-          |-- QuerySafetyError       # HTTP 403 (unsafe queries)
+```json
+{
+  "correlation_id": "...",
+  "status": "success | error",
+  "data": "<any>",
+  "error": {"message": "..."} | null,
+  "pagination": {"limit": 0, "offset": 0, "total": 0} | null,
+  "warnings": ["..."] | null
+}
 ```
 
-### `safe_tool_call()` Error Boundary
+When `error` is passed as a plain string it is wrapped into `{"message": str}`. When passed as a dict it is used verbatim. The keys `error`, `pagination`, and `warnings` are omitted when their value is `None`; `correlation_id`, `status`, and `data` are always present (`data` is serialized as `null` when it is `None`).
 
-Located at the end of `utils.py`, this function wraps every tool invocation:
+## Async Client
+
+`ServiceNowClient(settings, auth_provider)` is an async context manager over `httpx.AsyncClient`. The timeout is configured via `HTTPX_TIMEOUT_SECONDS` (default 30 seconds, range 1-600).
 
 ```python
-async def safe_tool_call(fn, correlation_id) -> str:
-    try:
-        return await fn()
-    except ForbiddenError as e:
-        sentry_capture(e)
-        return format_response(
-            data=None, correlation_id=correlation_id,
-            status="error", error=f"Access denied by ServiceNow ACL: {e}",
-        )
-    except Exception as e:
-        sentry_capture(e)
-        return format_response(
-            data=None, correlation_id=correlation_id,
-            status="error", error=str(e),
-        )
+async with ServiceNowClient(settings, auth_provider) as client:
+    record = await client.get_record("incident", sys_id)
 ```
 
-Key properties:
+Auth headers are produced by `BasicAuthProvider.get_headers()` (async for future OAuth2 extensibility). Each request also carries an `X-Correlation-ID` header (a fresh UUID4).
 
-- **Tool functions never raise to MCP** - all exceptions become serialized response envelopes
-- **Both paths capture to Sentry** - every error is tracked
-- **`ForbiddenError` gets special treatment** - ACL denials produce a specific error message
-- **No manual try/except needed** - tool functions rely entirely on this wrapper
+`_raise_for_status()` maps HTTP status codes to the exception hierarchy defined in `errors.py`:
 
-## ServiceNow Client
-
-`ServiceNowClient` in `client.py` is an async context manager wrapping `httpx.AsyncClient`:
-
-- **Timeout**: 30 seconds
-- **`_ensure_client()`**: Raises `RuntimeError` (not assert) if the client is used outside the context manager
-- **`_raise_for_status()`**: Maps HTTP status codes to custom exceptions and sets Sentry `"http"` context with `status_code`, `method`, and `url` before raising
-- **An extensive set of async methods** covering: records, attachments, metadata, aggregation, CRUD, CMDB, email, import sets, reports, code search, service catalog, ATF, and more
-- **Input validation**: Uses `validate_identifier()` for table and field names
-
-### HTTP Status Mapping
-
-| HTTP Status | Exception |
+| HTTP | Exception |
 |---|---|
 | 401 | `AuthError` |
-| 403 | `ForbiddenError` |
+| 403 | `ACLError` (when body matches ACL indicator regex) or `ForbiddenError` |
 | 404 | `NotFoundError` |
 | 500+ | `ServerError` |
-| 400+ (other) | `ServiceNowMCPError` |
+| Other 4xx | `ServiceNowMCPError` |
 
-## TOON Serialization
+## State
 
-All tool output uses **TOON format** - not raw JSON. TOON is an LLM-optimized serialization format.
+The only in-memory mutable state is `PreviewTokenStore` in `state.py`:
 
-### `serialize(data)` in `utils.py`
+- TTL: 300 seconds (5 minutes).
+- Capacity: 1000 entries.
+- `create(payload) -> str` stores a dict and returns a UUID token.
+- `consume(token) -> dict | None` retrieves and deletes in one step (single-use).
+- All mutations are serialized through an `asyncio.Lock`.
+- `_sweep_expired()` reclaims stale entries before capacity checks.
 
-```python
-def serialize(data: Any) -> str:
-    try:
-        return toon_encode(data)
-    except Exception as e:
-        logger.warning("TOON encoding failed, falling back to JSON", exc_info=True)
-        sentry_capture(e)
-        return json.dumps(data, indent=2)
-```
+This backs the preview-then-apply write flow: `record_write` (with `preview=True`) creates a token containing the validated payload; `record_apply` consumes that token and executes the write.
 
-Falls back to JSON if TOON encoding fails, capturing the failure to Sentry.
+## Choice and Dictionary Registries
 
-### `format_response()` Envelope
+**ChoiceRegistry** maps human-readable labels to internal values for state-like fields. It ships 6 default table-field mappings (incident, change_request, problem, cmdb_ci, sc_request, sc_req_item) and lazily fetches instance-specific overrides from `sys_choice`. Labels are normalized to lowercase with spaces replaced by underscores. See [[Tool-Reference]] for the `resolve_choice` tool surface.
 
-Builds a standardized response envelope and serializes it:
+**DictionaryRegistry** resolves which fields on a given table carry executable script or markup content. It walks the `sys_db_object.super_class` chain child-first (bounded at depth 8, cycle-guarded), classifies fields by `internal_type` and attribute heuristics, and caches per-table results for the server lifetime. See [[Tool-Reference]] for the `describe` tool's `list_script_fields` action.
 
-```python
-format_response(
-    data=...,               # Any serializable data
-    correlation_id=...,     # Auto-injected by @tool_handler
-    status="success",       # "success" or "error"
-    error=None,             # str | dict | None
-    pagination=None,        # dict | None
-    warnings=None,          # list | None
-) -> str                    # Returns serialized TOON string
-```
+## Where Things Live
 
-The envelope always contains `correlation_id`, `status`, and `data`. Optional fields (`error`, `pagination`, `warnings`) are included only when provided. Error strings are wrapped as `{"message": error}` dicts.
-
-### Parsing Tool Output
-
-```python
-# CORRECT - use toon_decode
-from toon_format import decode as toon_decode
-result = toon_decode(raw_output)
-
-# WRONG - will fail on TOON-formatted output
-import json
-result = json.loads(raw_output)
-```
-
-## State Management
-
-Located in `state.py`, two token store classes provide in-memory state with automatic expiry.
-
-### Base Class: `_BaseTokenStore`
-
-- **UUID keys** - Every stored payload gets a unique UUID4 token
-- **TTL expiry** - Default 300 seconds, using `time.monotonic()` timestamps
-- **Max size** - 1000 entries, raises `RuntimeError` when full
-- **Lazy cleanup** - Expired entries swept on `create()` calls
-- **Methods**: `create(payload) -> str`, `get(token) -> dict | None`
-
-### `PreviewTokenStore` (Single-Use)
-
-Used for the record write preview/apply pattern. Adds a `consume(token)` method that retrieves the payload and deletes the token in one operation.
-
-### `QueryTokenStore` (Reusable)
-
-Used for the `build_query` -> query-consuming tools workflow. Tokens remain valid within their TTL and can be retrieved multiple times via `get()`.
-
-### Token Flow Example
-
-```
-build_query tool -> QueryTokenStore.create({"query": "state=1^priority=2"})
-                 -> returns token "abc-123"
-
-record_list tool -> resolve_query_token("abc-123", store, correlation_id)
-                 -> returns "state=1^priority=2"
-                 -> token still valid for reuse
-```
-
-## ChoiceRegistry
-
-Located in `choices.py`, provides lazy-loaded choice label resolution backed by the ServiceNow `sys_choice` table.
-
-### Initialization
-
-- Created in `create_mcp_server()` but data is **not** fetched until first use
-- Uses `asyncio.Lock` with a double-check pattern for thread-safe initialization
-- Fetches all choice records from `sys_choice` on first access
-- Falls back to hardcoded `_DEFAULTS` on fetch failure (captured to Sentry)
-
-### 6 Default Table/Field Mappings
-
-| Table | Field |
+| Path | Role |
 |---|---|
-| `incident` | `state` |
-| `change_request` | `state` |
-| `problem` | `state` |
-| `cmdb_ci` | `operational_status` |
-| `sc_request` | `state` |
-| `sc_req_item` | `state` |
+| `src/servicenow_mcp/server.py` | Bootstrap, `main()`, `list_tool_packages` |
+| `src/servicenow_mcp/tools/` | Tool group modules (one per group) and underscore-prefixed helpers |
+| `src/servicenow_mcp/investigations/` | Investigation modules (7 files) |
+| `src/servicenow_mcp/policy.py` | Table access, field masking, query safety, write gating |
+| `src/servicenow_mcp/client.py` | `ServiceNowClient` async HTTP layer |
+| `src/servicenow_mcp/config.py` | `Settings` model (pydantic-settings) |
+| `src/servicenow_mcp/decorators.py` | `@tool_handler` and Sentry arg redaction |
+| `src/servicenow_mcp/errors.py` | Exception hierarchy |
+| `src/servicenow_mcp/state.py` | `PreviewTokenStore` |
+| `src/servicenow_mcp/utils.py` | `format_response`, `safe_tool_call`, `ServiceNowQuery`, validators |
+| `src/servicenow_mcp/sentry.py` | Opt-in Sentry SDK setup and helpers |
 
-### Label Normalization
+---
 
-Labels are normalized to lowercase with spaces replaced by underscores:
-
-- `"New"` -> `"new"`
-- `"In Progress"` -> `"in_progress"`
-- `"On Hold"` -> `"on_hold"`
-
-### API
-
-```python
-# Resolve a label to its ServiceNow value (or passthrough if not found)
-await choices.resolve("incident", "state", "open")
-
-# Get all choices for a table/field pair
-choices.get_choices("incident", "state")  # Returns dict[str, str]
-```
-
-## Source Layout
-
-```
-src/servicenow_mcp/
-    server.py              # Entry point, bootstrap
-    config.py              # Settings (pydantic-settings)
-    auth.py                # Basic Auth provider
-    client.py              # ServiceNow HTTP client
-    decorators.py          # @tool_handler decorator
-    utils.py               # Serialization, query builder, validation
-    errors.py              # Exception hierarchy
-    policy.py              # Table access, field sensitivity, query safety
-    state.py               # PreviewTokenStore, QueryTokenStore
-    choices.py             # Choice label resolution (sys_choice)
-    sentry.py              # Sentry error tracking integration
-    packages.py            # Tool package registry (14 presets)
-    mcp_state.py           # Typed FastMCP state attachment helpers
-    types.py               # Type aliases
-    investigation_helpers.py  # Shared investigation utilities
-    investigations/        # 7 investigation modules
-        stale_automations.py
-        deprecated_apis.py
-        table_health.py
-        acl_conflicts.py
-        error_analysis.py
-        slow_transactions.py
-        performance_bottlenecks.py
-    tools/                 # Tool group modules
-        table.py
-        record.py
-        record_write.py
-        attachment.py
-        attachment_write.py
-        artifact_write.py
-        metadata.py
-        changes.py
-        debug.py
-        investigations.py
-        documentation.py
-        workflow.py
-        flow_designer.py
-        testing.py
-        domains/           # Domain-specific tools (ITSM)
-            incident.py
-            change.py
-            cmdb.py
-            problem.py
-            request.py
-            knowledge.py
-            service_catalog.py
-```
+See also: [[Safety-and-Policy]] for guardrails and write gating, [[Telemetry]] for Sentry integration details, [[Tool-Packages]] for the full package registry.
