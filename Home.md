@@ -1,53 +1,37 @@
 # ServiceNow Platform MCP Server
 
-`servicenow-platform-mcp` is an async Python 3.12+ MCP server that gives AI assistants structured access to a ServiceNow instance. It communicates over stdio, exposes a composable tool surface for schema discovery, record operations, Flow Designer inspection, audit-trail queries, investigation playbooks, and Service Catalog ordering - all governed by built-in safety controls that deny sensitive tables, mask credentials in responses, enforce query-safety limits on large tables, and gate writes in production environments.
+`servicenow-platform-mcp` gives an MCP client controlled access to ServiceNow
+through ServiceNow REST APIs. It runs as a local child process over MCP stdio.
 
----
+## Choose a path
 
-## Wiki Directory
+### Operators
 
-Go to the page that matches what you need:
+1. [[Getting-Started]] - install the server, configure OAuth, connect an MCP client, and verify access.
+2. [[Configuration]] - set environment variables and choose a tool package.
+3. [[Tool-Packages]] - choose the smallest tool surface that meets the use case.
+4. [[Tool-Reference]] - find tool actions, inputs, limits, and response behavior.
+5. [[Safety-and-Policy]] - understand table restrictions, masking, query limits, and write gates.
 
-| Page | Go here if you need to... |
-|------|---------------------------|
-| [[Getting-Started]] | Install the server, configure credentials, and run your first query. |
-| [[Configuration]] | Understand every environment variable and its effect on runtime behavior. |
-| [[Tool-Packages]] | Choose a preset package or build a custom tool surface from individual groups. |
-| [[Tool-Reference]] | Look up a specific tool's actions, parameters, required arguments, or response shape. |
-| [[Investigations]] | Run or author investigation playbooks (stale automations, deprecated APIs, ACL conflicts, and more). |
-| [[Architecture]] | Understand the server bootstrap sequence, tool registration pattern, client lifecycle, and error hierarchy. |
-| [[Safety-and-Policy]] | Learn which tables are denied, how fields are masked, how query safety works, and how write gating protects production. |
-| [[Telemetry]] | Configure Sentry integration and understand argument redaction before data leaves the process. |
-| [[Development]] | Run the test suite, lint, type-check, and contribute changes. |
+### Contributors
 
----
+1. [[Development]] - set up a checkout, run checks, and understand CI.
+2. [[Architecture]] - follow bootstrap, authentication, tool registration, state, and error flow.
+3. [[Telemetry]] - configure or change Sentry and bounded runtime telemetry.
 
-## Installation
+## Operational facts
 
-For install instructions, dependency setup, and first-run guidance, see the repository [README](https://github.com/AstreaTech/servicenow-platform-mcp#readme).
+- An MCP client launches the server. It is not an HTTP service.
+- Authentication uses public ServiceNow OAuth authorization-code PKCE S256.
+- The first ServiceNow call opens the browser on the machine running the server.
+- The authorizing ServiceNow user's roles and ACLs apply to requests.
+- Access tokens stay in process memory. They are not persisted or placed in URLs.
+- `MCP_TOOL_PACKAGE` controls loaded tools. It does not grant ServiceNow access.
+- `SERVICENOW_ENV=prod` or `SERVICENOW_ENV=production` blocks local writes.
 
----
+## Project links
 
-## Quick Facts
-
-- **Version**: 0.10.0
-- **License**: MIT
-- **Python**: 3.12, 3.13, 3.14
-- **Transport**: stdio (MCP SDK)
-- **Build system**: hatchling
-- **Package manager**: uv
-
----
-
-## Project Layout
-
-```
-src/servicenow_mcp/
-  server.py          # Bootstrap and entry point
-  config.py          # Settings (pydantic-settings)
-  client.py          # Async HTTP client for ServiceNow REST API
-  policy.py          # Table deny-list, field masking, query safety, write gating
-  errors.py          # Exception hierarchy
-  tools/             # One module per tool group
-  investigations/    # Investigation playbook modules
-```
+- [Repository](https://github.com/Xerrion/servicenow-platform-mcp)
+- [PyPI](https://pypi.org/project/servicenow-platform-mcp/)
+- [Issues](https://github.com/Xerrion/servicenow-platform-mcp/issues)
+- [License](https://github.com/Xerrion/servicenow-platform-mcp/blob/main/LICENSE)

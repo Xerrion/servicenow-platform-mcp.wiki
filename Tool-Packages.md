@@ -1,87 +1,54 @@
 # Tool Packages
 
-`MCP_TOOL_PACKAGE` controls which tools the server exposes at startup. It defaults to `full`. The server must restart for changes to take effect.
+Tool packages control which MCP tools load at server startup. Set the active
+package with `MCP_TOOL_PACKAGE`.
 
-For the complete tool reference see [[Tool-Reference]]. For all environment variables see [[Configuration]].
+`list_tool_packages` is always available. It lists package definitions and
+groups; it does not report the active package.
 
-## Tool Counting Convention
+## Presets
 
-Every tool count in this document includes the always-on `list_tool_packages` tool. This tool is registered unconditionally - it is not part of any package - and returns the package registry so callers can discover the active surface without out-of-band knowledge.
+Counts include `list_tool_packages`.
 
-## Preset Packages
+| Package | Public tools | Use |
+| --- | ---: | --- |
+| `full` | 15 | All groups, including record and attachment writes. |
+| `readonly` | 11 | Read, investigation, analysis, audit, Flow, and Code Search tools. |
+| `core_readonly` | 4 | `query`, `describe`, and read-only `attachment`. |
+| `none` | 1 | Only `list_tool_packages`. |
 
-| Package | Groups | Tools | Description |
-|---------|--------|-------|-------------|
-| `full` | 11 | 14 | Complete read/write surface for development instances |
-| `readonly` | 8 | 10 | Read-focused; no `record_write`, `record_apply`, `build_query`, or `service_catalog` |
-| `core_readonly` | 3 | 5 | Minimal - query, describe, attachments |
-| `none` | 0 | 1 | Only `list_tool_packages`; useful for connectivity checks |
+## Custom packages
 
-## Full Tool List Per Preset
+Use comma-separated group names:
 
-### `full` - 14 tools
-
-`list_tool_packages`, `query`, `build_query`, `describe`, `record_read`, `record_write`, `record_apply`, `attachment`, `attachment_write`, `investigate`, `resolve_choice`, `service_catalog`, `audit`, `flow`
-
-### `readonly` - 10 tools
-
-`list_tool_packages`, `query`, `describe`, `record_read`, `attachment`, `attachment_write`, `investigate`, `resolve_choice`, `audit`, `flow`
-
-### `core_readonly` - 5 tools
-
-`list_tool_packages`, `query`, `describe`, `attachment`, `attachment_write`
-
-### `none` - 1 tool
-
-`list_tool_packages`
-
-## Runtime-Gated Writes
-
-The `readonly` and `core_readonly` presets load `attachment_write` because the `attachment` group registers both its read and write tools as a pair. Write operations (`upload`, `delete`) are blocked at runtime by `write_gate` when the environment is production or the target table is denied. In non-production environments, `attachment_write` remains functional even under the readonly presets.
-
-## Custom Packages
-
-Set `MCP_TOOL_PACKAGE` to a comma-separated list of group names to compose a bespoke surface:
-
-```bash
-MCP_TOOL_PACKAGE=query,describe,audit
+```text
+MCP_TOOL_PACKAGE=query,describe,record_read,attachment
 ```
 
-A single group name also works - `MCP_TOOL_PACKAGE=service_catalog` loads only that group (plus `list_tool_packages`).
+Valid groups:
 
-Valid group names: `query`, `build_query`, `describe`, `record_read`, `record_write`, `attachment`, `investigate`, `resolve_choice`, `service_catalog`, `audit`, `flow`.
-
-If a token in the comma-separated list does not match a known group name, the server logs an `ImportError` and captures it via Sentry; the remaining groups still load.
-
-## Tool-Group to Tool Mapping
-
-Most groups register a single MCP tool with the same name as the group. Two groups register a pair:
-
-| Group | Tools registered |
-|-------|-----------------|
-| `query` | `query` |
-| `build_query` | `build_query` |
-| `describe` | `describe` |
-| `record_read` | `record_read` |
-| `record_write` | `record_write`, `record_apply` |
-| `attachment` | `attachment`, `attachment_write` |
-| `investigate` | `investigate` |
-| `resolve_choice` | `resolve_choice` |
-| `service_catalog` | `service_catalog` |
-| `audit` | `audit` |
-| `flow` | `flow` |
-
-## Runtime Introspection
-
-Call `list_tool_packages` to see the registry. It returns group names per preset:
-
-```json
-{
-  "full": ["query", "build_query", "describe", "record_read", "record_write", "attachment", "investigate", "resolve_choice", "service_catalog", "audit", "flow"],
-  "readonly": ["query", "describe", "record_read", "attachment", "investigate", "resolve_choice", "audit", "flow"],
-  "core_readonly": ["query", "describe", "attachment"],
-  "none": []
-}
+```text
+query
+describe
+record_write
+record_read
+attachment
+attachment_write
+investigate
+resolve_choice
+service_catalog
+analysis
+flow
+code_search
 ```
 
-Use the group-to-tool mapping above to determine individual tool names from these group lists.
+`record_write` registers both `record_write` and `record_apply`. Do not add
+`record_apply` as a group. `attachment` is read-only; add
+`attachment_write` explicitly for upload and delete. `service_catalog` is a
+tool group, not a preset.
+
+Package selection controls tool exposure. ServiceNow OAuth scopes, REST
+policies, roles, and ACLs remain the authorization controls.
+
+For tool actions and parameters, see [[Tool-Reference]]. For local write
+blocking and query safety, see [[Safety-and-Policy]].

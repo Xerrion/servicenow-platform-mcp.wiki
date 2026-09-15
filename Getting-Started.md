@@ -1,157 +1,153 @@
 # Getting Started
 
-This tutorial walks you through a first session with the servicenow-platform-mcp server. You have it installed and connected to an MCP client; now you want to do useful things. Each step builds on the last - by the end you will have queried records, inspected schema, written safely, resolved choice labels, and run an investigation.
+Use this guide to install the server, connect it to an MCP client, and complete
+one read from ServiceNow.
 
 ## Prerequisites
 
-- Server installed and running (see INSTALL.md)
-- Credentials pointing at a dev or sandbox ServiceNow instance
-- `MCP_TOOL_PACKAGE` set to `full` (the default)
+- Python 3.12 or newer.
+- `uv`.
+- An MCP client that supports local stdio servers.
+- A ServiceNow instance and permission to create or use an Application Registry entry.
+- A ServiceNow user with roles, REST API access, and table and field ACL access for selected tools.
 
-## 1. Confirm the Server Is Up
+The browser and MCP server must run on the same machine. OAuth uses an IPv4
+loopback callback.
 
-Call `list_tool_packages` with no arguments.
+## Install
 
-This tool is special: it bypasses `@tool_handler` entirely and returns raw JSON - no `status` field, no `correlation_id`, no error envelope. It is always registered regardless of your active package.
+### Source checkout
 
-Expected output:
+```bash
+git clone https://github.com/Xerrion/servicenow-platform-mcp.git
+cd servicenow-platform-mcp
+uv sync --group dev
+```
+
+Configure the MCP client to launch the checkout with:
+
+```text
+uv run servicenow-platform-mcp
+```
+
+### Published package
+
+Confirm that your package index contains the release and behavior required by
+your environment before using a published package:
+
+```bash
+uvx servicenow-platform-mcp
+```
+
+The server uses stdio. The MCP client launches it as a subprocess. Do not
+configure it as an HTTP endpoint.
+
+## Configure ServiceNow OAuth
+
+In **System OAuth > Application Registry**, create or select an application:
+
+1. Set **Public Client** to `true`.
+2. Enable authorization-code PKCE with **S256**.
+3. Enable the `useraccount` scope.
+4. Register the exact redirect URL:
+
+   ```text
+   http://127.0.0.1:8765/oauth/callback
+   ```
+
+5. Save the application and copy its public client ID.
+
+OAuth identifies the user. It does not grant table or field access. ServiceNow
+REST policies, roles, row visibility, and ACLs still apply.
+
+## Configure the server
+
+Pass settings through the MCP client's process environment, or create `.env`
+and `.env.local` in the server's working directory:
+
+```dotenv
+SERVICENOW_INSTANCE_URL=https://your-instance.service-now.com
+SERVICENOW_OAUTH_CLIENT_ID=your-public-client-id
+SERVICENOW_OAUTH_REDIRECT_URI=http://127.0.0.1:8765/oauth/callback
+MCP_TOOL_PACKAGE=readonly
+SERVICENOW_ENV=dev
+```
+
+`SERVICENOW_OAUTH_SCOPE` is optional. It defaults to `useraccount`. Set it only
+when the Application Registry enables another valid OAuth scope-token value.
+Multiple scope tokens use one space between tokens.
+
+The instance value must be an HTTPS origin without credentials, path, query, or
+fragment. The redirect URI must use
+`http://127.0.0.1:<port>/oauth/callback`, with port `1024`-`65535`, and must
+match the registered URL exactly. `localhost` is not accepted.
+
+Do not configure `SERVICENOW_API_KEY`, `SERVICENOW_USERNAME`, or
+`SERVICENOW_PASSWORD`. Non-empty values fail startup. A stale
+`SERVICENOW_OAUTH_CLIENT_SECRET` is ignored; remove it.
+
+The server reads `.env`, then `.env.local`, then process environment variables.
+Later sources override earlier sources. Restart the full MCP process after
+configuration changes. Never commit dotenv files.
+
+See [[Configuration]] for defaults, validation, package groups, and limits.
+
+## Configure the MCP client
+
+Client configuration shape varies. Use its equivalent stdio fields for
+`command`, `args`, working directory, and `env`:
 
 ```json
 {
-  "full": ["query", "build_query", "describe", "record_read", "record_write", "attachment", "investigate", "resolve_choice", "service_catalog", "audit", "flow"],
-  "readonly": ["query", "describe", "record_read", "attachment", "investigate", "resolve_choice", "audit", "flow"],
-  "core_readonly": ["query", "describe", "attachment"],
-  "none": []
+  "command": "uv",
+  "args": ["run", "servicenow-platform-mcp"],
+  "cwd": "/path/to/servicenow-platform-mcp",
+  "env": {
+    "SERVICENOW_INSTANCE_URL": "https://your-instance.service-now.com",
+    "SERVICENOW_OAUTH_CLIENT_ID": "your-public-client-id",
+    "SERVICENOW_OAUTH_REDIRECT_URI": "http://127.0.0.1:8765/oauth/callback",
+    "MCP_TOOL_PACKAGE": "readonly"
+  }
 }
 ```
 
-If your MCP client shows only `list_tool_packages` and nothing else, your `MCP_TOOL_PACKAGE` value is `none` or does not match a valid preset or comma-separated group list.
+`cwd` is a client setting, not an MCP protocol field. Do not put tokens,
+authorization codes, PKCE verifiers, callback query strings, passwords, API
+keys, or client secrets in client configuration.
 
-## 2. Inspect a Table
+## Verify setup
 
-Call `describe` with only `table`:
+1. Restart the MCP server.
+2. Call `list_tool_packages`. It does not contact ServiceNow.
+3. Call `query` with a small read against a permitted table:
 
-```json
-{ "table": "incident" }
-```
+   ```text
+   table="incident", fields="sys_id,number", limit=1
+   ```
 
-When `action` is omitted (or empty string), `describe` runs the default field-metadata flow: it queries `sys_dictionary` and returns each field's name, label, type, max_length, mandatory flag, read_only flag, reference_table, and choice_count.
+4. Complete browser authorization when prompted.
+5. Confirm a successful response.
 
-The `action` parameter accepts exactly one value: `"list_script_fields"`. Any other string - for example `action: "fields"` - returns the error:
+Use another table when the user cannot access `incident`.
 
-```
-Unknown describe action 'fields'. Valid actions: ['list_script_fields'].
-```
+The first ServiceNow call opens the default browser. REST calls use a Bearer
+header. A restart or token expiry requires authorization again. A REST 401 does
+not replay the request.
 
-Do not guess action names. Omit the parameter for field metadata; pass `"list_script_fields"` when you need the script-bearing fields on a table.
+## Troubleshooting
 
-## 3. Query Records
+| Symptom | Action |
+| --- | --- |
+| Invalid configuration at startup | Check variable names and values. Check the MCP client's process environment and working directory. |
+| `Cannot open the local browser` | Check the browser on the machine running the server. |
+| `Cannot bind OAuth loopback port` | Close a known conflicting listener, or configure and register another allowed `127.0.0.1` port. |
+| `ServiceNow authorization timed out` | Authorize on the same machine before the timeout. Check the exact redirect URL and retry. |
+| ServiceNow rejects the scope | Enable `useraccount`, or set `SERVICENOW_OAUTH_SCOPE` to an enabled valid scope-token value. |
+| OAuth token exchange rejected | Check Public Client, PKCE S256, client ID, scope, and exact redirect URL. |
+| REST 401 or `User Not Authenticated` | Authorize on the next call. If it persists, ask an administrator to check scopes, REST policy, and user access. |
+| HTTP 403 | Check REST resource permissions, roles, table ACLs, and field ACLs. |
+| No tools appear | Check `MCP_TOOL_PACKAGE` and call `list_tool_packages`. |
+| Writes are blocked | `SERVICENOW_ENV=prod` and `production` block local writes. Use a sub-production instance for write testing. |
 
-Call `query` with:
-
-```json
-{ "table": "incident", "limit": 5 }
-```
-
-The response envelope includes `data` (the masked records), `pagination` with `offset`, `limit`, and `total`, plus a `correlation_id` for tracing.
-
-To filter, pass `encoded_query` using ServiceNow's encoded query syntax:
-
-```json
-{ "table": "incident", "limit": 5, "encoded_query": "active=true^priority=1" }
-```
-
-The server enforces query safety: limits are capped at `MAX_ROW_LIMIT` (default 100), and large tables (syslog, sys_audit, sys_log_transaction, sys_email_log) require a date-bounded filter.
-
-## 4. Read One Record
-
-Take a `sys_id` from the query results and call `record_read`:
-
-```json
-{ "table": "incident", "sys_id": "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6" }
-```
-
-The response includes the full masked record plus `script_fields` - the list of script-bearing fields detected on that table via the DictionaryRegistry.
-
-Exactly one of `sys_id` or `name` must be supplied. Passing both returns an error; passing neither also returns an error. When using `name`, if multiple records match the server returns an ambiguity error rather than guessing.
-
-## 5. Write Safely (Preview-Then-Apply)
-
-Writes use a two-step pattern by default.
-
-**Step 5a - Preview:**
-
-```json
-{
-  "table": "incident",
-  "action": "update",
-  "sys_id": "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6",
-  "data": "{\"short_description\": \"Updated via MCP\"}"
-}
-```
-
-Because `preview` defaults to `True`, the server does not touch ServiceNow. It fetches the current record, computes a diff, stores the payload in a single-use token store (TTL 5 minutes), and returns a `preview_token` along with the masked diff.
-
-**Step 5b - Apply:**
-
-```json
-{ "preview_token": "b7e4f9a2-1c3d-4e5f-8a9b-0c1d2e3f4a5b" }
-```
-
-Call `record_apply` with the `preview_token` parameter (not `token` - the parameter name is `preview_token`). The server consumes the token, re-validates write permissions, and executes the update. The token is single-use; replaying it returns `"Invalid or expired preview token"`.
-
-## 6. Resolve Choice Labels
-
-Human-readable labels like "In Progress" do not match the numeric values ServiceNow stores. Call `resolve_choice` to map them:
-
-```json
-{ "table": "incident", "field": "state" }
-```
-
-With no `label` parameter, this returns all known choices for that field (e.g. open=1, in_progress=2, on_hold=3, resolved=6, closed=7, canceled=8). Pass `label` to resolve a single value:
-
-```json
-{ "table": "incident", "field": "state", "label": "in_progress" }
-```
-
-Labels are normalized: lowercase, spaces replaced with underscores.
-
-## 7. Run an Investigation
-
-The `investigate` tool dispatches predefined analysis playbooks. Call it with:
-
-```json
-{
-  "action": "run",
-  "name": "stale_automations",
-  "params": "{\"stale_days\": 90}"
-}
-```
-
-The parameter is `name` (not `investigation`). The `params` value is a JSON string parsed server-side.
-
-Three actions are available:
-
-- `run` - execute the investigation and return findings
-- `explain` - given an `element_id` (format `table:sys_id`), ask all registered investigations to explain that element
-- `describe` - list available investigations and their parameters (no platform I/O)
-
-Seven investigations are registered: `stale_automations`, `deprecated_apis`, `table_health`, `acl_conflicts`, `error_analysis`, `slow_transactions`, `performance_bottlenecks`.
-
-## 8. Production Safety
-
-When `SERVICENOW_ENV` is set to `prod` or `production`, ALL write operations are blocked regardless of table. The server returns a serialized error envelope with the message:
-
-```
-Write operations are blocked in production environments
-```
-
-This applies to `record_write`, `record_apply`, `attachment_write`, and the write actions on `service_catalog` (ordering, cart operations). There is no override flag - the block is absolute for the environment.
-
-Even outside production, 8 security-sensitive tables are permanently denied for writes (and reads): `sys_user_has_password`, `oauth_credential`, `oauth_entity`, `sys_certificate`, `sys_ssh_key`, `sys_credentials`, `discovery_credentials`, `sys_user_token`.
-
-## Where to Go Next
-
-- [[Tool-Reference]] - complete parameter and response documentation for every tool
-- [[Investigations]] - the 7 registered playbooks, their parameters, and element_id format
-- [[Safety-and-Policy]] - denied tables, field masking, query safety, and write gating in detail
+For REST policy migration, see [[Configuration]]. Adjust only the affected
+policy. Do not add an API key or disable unrelated protection.

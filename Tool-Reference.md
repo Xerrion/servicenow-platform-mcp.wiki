@@ -1,533 +1,297 @@
 # Tool Reference
 
-Canonical per-tool reference for all 14 MCP tools registered by the ServiceNow Platform MCP server. For package selection see [[Tool-Packages]]. For safety policy and write gating see [[Safety-and-Policy]].
+Complete reference for all 15 public tools in 13 tool groups. Use this page when
+you need an action, input, limit, or response detail. Tools use dispatcher
+patterns and ServiceNow encoded queries.
+
+Operational tools return responses as JSON strings with `status`, `data`, and optional `error`, `pagination`, `selection`, and non-empty `warnings`. The always-on `list_tool_packages` tool returns the preset-to-group registry directly. Selection metadata describes selected fields or sections, effective limits, and truncation. Use the supplied continuation metadata to complete bounded reads.
+
+For security guardrails that apply across all tools, see [[Safety-and-Policy]]. For worked examples of complex queries and multi-tool workflows, see [Agent Recipes](../../docs/agent-recipes.md).
 
 ---
 
-## Response Envelope
+## Always-On Tool
 
-All tools except `list_tool_packages` return a JSON string produced by `format_response`. The envelope shape:
+The `list_tool_packages` tool is always available, regardless of which tool package is configured.
 
-```json
-{
-  "correlation_id": "<uuid4>",
-  "status": "success" | "error",
-  "data": <any>,
-  "error": {"message": "<str>"},
-  "pagination": {"offset": 0, "limit": 20, "total": 42},
-  "warnings": ["..."]
-}
-```
-
-- `correlation_id` is injected by the `@tool_handler` decorator. It is not a caller parameter - do not pass it.
-- `error` is present only when `status` is `"error"`. A string error is wrapped as `{"message": "<str>"}`.
-- `pagination` and `warnings` are present only when applicable.
-
-**Exception:** `list_tool_packages` is the only tool not wrapped by `@tool_handler`. It has no envelope, no `correlation_id`, and no error safety net.
+| Tool                 | Description                                     | Key Parameters |
+| -------------------- | ----------------------------------------------- | -------------- |
+| `list_tool_packages` | List available tool packages and their contents | -              |
 
 ---
 
-## `list_tool_packages`
+## Introspection Tools
 
-List all registered packages and the tool groups in each.
+### `query`
 
-**Packages:** always loaded (regardless of `MCP_TOOL_PACKAGE`).
+Search and retrieve records from any table using ServiceNow encoded query strings.
 
-| Name | Type | Required | Default | Description |
-|------|------|----------|---------|-------------|
-| _(none)_ | - | - | - | Takes no parameters |
+- **Purpose:** Primary tool for finding records, auditing history (`sys_audit`), or checking logs (`syslog`).
+- **Key Parameters:**
+  - `table`: Target table name (e.g., `incident`).
+  - `encoded_query`: ServiceNow query string (e.g., `active=true^priority=1`).
+  - `sys_id`: Select exact-record mode. With no `fields`, this mode returns `sys_id,sys_updated_on`.
+  - `fields`: Required in list mode. Use a comma-separated field projection, or `*` for all fields. `sys_id` is always included.
+  - `resolve_labels`: Optional label-to-value resolution (e.g., `state=open`).
+  - `display_values`: If `true`, returns human-readable labels in a `_display` object.
+  - `limit`, `offset`, `order_by`: Pagination and sorting.
+- **Example:**
 
-Returns a raw JSON dump of the package registry - not the standard envelope.
+  ```python
+   await query(table="incident", encoded_query="active=true^priority=1", fields="number,short_description")
+   ```
 
-```json
-{"full": ["query","build_query","describe","record_read","record_write","attachment","investigate","resolve_choice","service_catalog","audit","flow"], "readonly": [...], "core_readonly": [...], "none": []}
-```
+ServiceNow encoded queries are the only supported query construction interface. Copy a filter breadcrumb from a ServiceNow list, or construct the encoded query string directly, then pass it in `encoded_query`. Query safety still applies.
 
----
+Only `table` is required by the `query` schema. Optional string inputs default to null, so callers can omit unused arguments instead of passing empty strings. List mode still requires `fields`. Empty or null filters are not sent to ServiceNow. Numeric defaults and false display-value flags remain meaningful values.
 
-## `query`
+### `describe`
 
-Read records, run aggregates, or fetch a single record from any ServiceNow table.
+Retrieve inherited schema and metadata for a table, or enumerate its script-bearing fields.
 
-**Packages:** `full`, `readonly`, `core_readonly`.
+- **Purpose:** Understand a table's structure before querying or writing; discover dictionary-driven script fields at runtime.
+- **Key Parameters:**
+   - `action`: Optional. Empty uses normal table description. `list_script_fields` returns the resolved super_class `chain` and the script-bearing fields (`name`, `internal_type`, `inherited_from`, `via_heuristic`) for the supplied `table`. `list_tables` lists tables from `sys_db_object`.
+  - `table`: Target table name (required for both actions).
+  - `verbose`: If `true`, returns all platform metadata (otherwise returns a slim summary per field).
+  - `fields`: Optional field projection. Empty returns an alphabetical page of 25 fields; `*` returns all fields.
+  - `field_offset`: Offset for continuing the default field page.
+  - `field_limit`: Page size from 1 to 100.
+- **Example:**
 
-| Name | Type | Required | Default | Description |
-|------|------|----------|---------|-------------|
-| `table` | str | yes | - | Table name |
-| `sys_id` | str | no | - | Fetch one record by sys_id |
-| `encoded_query` | str | no | - | ServiceNow encoded query string |
-| `fields` | str | no | - | Comma-separated field projection |
-| `limit` | int | no | `20` | Max rows (capped by `MAX_ROW_LIMIT`) |
-| `offset` | int | no | `0` | Pagination offset |
-| `order_by` | str | no | - | Field name; prefix `-` for descending |
-| `display_values` | bool | no | `False` | Return display values for reference/choice fields |
-| `aggregate` | str | no | - | Aggregation spec (e.g. `count,avg:duration`) |
-| `group_by` | str | no | - | Group aggregate results by field |
-| `resolve_labels` | str | no | - | `field=label` pairs resolved via ChoiceRegistry |
+  ```python
+  await describe(table="incident")
+  await describe(action="list_script_fields", table="sys_script")
+  ```
 
-**Modes:** Three mutually exclusive modes resolved before table validation:
-
-1. **sys_id mode** - `sys_id` set: single-record fetch.
-2. **Aggregate mode** - `aggregate` set (with optional `group_by`): Stats API.
-3. **Query mode** - neither: paginated record list.
-
-**Mutex rules** (each returns a validation error):
-
-- `sys_id` + `aggregate`: `"Cannot combine sys_id with aggregate; sys_id mode fetches a single record."`
-- `sys_id` + `group_by`: `"Cannot combine sys_id with group_by; sys_id mode fetches a single record."`
-- `group_by` without `aggregate`: `"group_by requires aggregate to be set (aggregate mode only)."`
-
-**Example:**
-
-```json
-{"table": "incident", "encoded_query": "priority=1^state=2", "limit": 5, "order_by": "-sys_created_on"}
-```
+Ordinary field listing and explicit lookup walk the bounded `sys_db_object.super_class` chain child-first. Child declarations override ancestor declarations. Each field includes `inherited_from`; direct fields use `null`. Pagination runs after de-duplication.
 
 ---
 
-## `describe`
+## Record Management
 
-Return field metadata for a table, or list its script-bearing fields.
+Record mutations use a two-stage preview/apply flow by default. A caller can explicitly set `preview=false` to request an immediate write.
 
-**Packages:** `full`, `readonly`, `core_readonly`.
+### `record_write`
 
-| Name | Type | Required | Default | Description |
-|------|------|----------|---------|-------------|
-| `table` | str | yes | - | Table name |
-| `fields` | str | no | - | Comma-separated field filter (bare mode only) |
-| `verbose` | bool | no | `False` | Full sys_dictionary rows minus noise fields |
-| `include_docs` | bool | no | `False` | Attach sys_documentation entries |
-| `action` | str | no | `""` | Only valid value: `"list_script_fields"` |
+Unified tool for staging `create`, `update`, or `delete` actions.
 
-**Bare mode** (default, `action` omitted or empty) is the standard field-metadata flow. It requires `table`. Returns `data.fields` (slim field metadata list), `data.field_count`, and optional `data.documentation`. Error when `table` is missing: `"table is required when action is not set."`.
+- **Purpose:** Perform mutations with built-in safety checks and preview flow.
+- **Key Parameters:**
+  - `action`: One of `create`, `update`, or `delete`.
+  - `table`: Target table name.
+  - `sys_id`: Required for `update` and `delete`.
+  - `data`: JSON string of field-value pairs for `create`/`update`, including complete script or markup values. Maximum 256 KiB of UTF-8 JSON, including field names and escaping. Omitted fields stay unchanged on update. Multiple script fields can be supplied together.
+  - `preview`: If `true` (default), stores the change in `PreviewTokenStore` and returns a `preview_token`.
+- **Notes:** No local script-file loading. Dictionary types are queried only for supplied fields, with child-first inheritance. Fields resolved as `internal_type == 'xml'` require string values containing well-formed XML before staging or mutation; empty, null, and malformed values are rejected for these XML fields. Non-XML fields are not subject to XML validation. Creates also check mandatory fields across the bounded `sys_db_object.super_class` chain before preview creation or direct mutation, and again on apply. Child declarations take precedence, including non-mandatory overrides. Metadata request errors block writes; fields hidden by dictionary ACLs cannot receive local validation. Script syntax is not checked.
+- **Example:**
 
-**`action="list_script_fields"`** walks the `super_class` chain and returns script-bearing fields with inheritance info. Returns `data.script_fields` and `data.chain`.
+  ```python
+  # Stage a create
+  preview = await record_write(action="create", table="incident", data='{"short_description": "New issue"}')
+  # Returns: {"data": {"preview_token": "uuid-token-here", ...}}
+  ```
 
-**Unknown action error:** `"Unknown describe action '<value>'. Valid actions: ['list_script_fields']."`
+### `record_read`
 
-Common mistake: callers pass `action="fields"` or `action="table"` expecting field metadata. Both are wrong. To get field metadata, omit `action` entirely.
+Read-only counterpart to `record_write` for any table.
 
-**Example:**
+- **Purpose:** Inspect an existing record (and learn its script-bearing fields) before composing a multi-field update through `record_write.data`.
+- **Key Parameters:**
+  - `table`: Target table name.
+  - `sys_id` **or** `name`: Exactly one must be supplied. Ambiguous names (more than one match) and missing records return a structured error.
+  - `fields`: Optional field projection. Empty returns compact identity/update fields plus discovered script-bearing fields; `*` returns the full masked record. `sys_id` is always included.
+- **Response:** Masked record fields plus the `script_fields` list resolved from `sys_dictionary` for the table.
+- **Availability:** Included in both the `full` and `readonly` packages.
+- **Example:**
 
-```json
-{"table": "sys_script", "action": "list_script_fields"}
-```
+  ```python
+  await record_read(table="sys_script", name="Validate priority on insert")
+  ```
 
----
+### `record_apply`
 
-## `record_read`
+Commits a write operation previously staged with `record_write(preview=true)`.
 
-Fetch a single record by sys_id or name, with script-field discovery.
+- **Purpose:** Finalize a mutation after inspecting the preview.
+- **Key Parameters:**
+  - `preview_token`: The token returned by `record_write`.
+- **Example:**
 
-**Packages:** `full`, `readonly`.
-
-| Name | Type | Required | Default | Description |
-|------|------|----------|---------|-------------|
-| `table` | str | yes | - | Table name |
-| `sys_id` | str | no | - | Record sys_id |
-| `name` | str | no | - | Resolve via `name=<value>` query |
-
-**Cross-parameter constraints:** Exactly one of `sys_id` or `name` must be supplied.
-
-- Both: `"Provide exactly one of sys_id or name, not both."`
-- Neither: `"Provide exactly one of sys_id or name."`
-- Ambiguous name: `"Ambiguous name='<value>' on table '<table>': multiple records match."`
-- Not found: `"No record found with name='<value>' on table '<table>'."`
-
-**Returns:** `data.record` (masked), `data.script_fields` (list from DictionaryRegistry).
-
-**Example:**
-
-```json
-{"table": "sys_script_include", "name": "TableUtils"}
-```
+  ```python
+  await record_apply(preview_token="uuid-token-here")
+  ```
 
 ---
 
-## `record_write`
+## Specialized Dispatchers
 
-Create, update, or delete a record. **Default is `preview=True`** - the call validates and stores the payload, returning a single-use token. Direct commit requires `preview=False`.
+### `attachment`
 
-**Packages:** `full`.
+Unified dispatcher for reading and downloading record attachments.
 
-| Name | Type | Required | Default | Description |
-|------|------|----------|---------|-------------|
-| `action` | str | yes | - | `create`, `update`, or `delete` |
-| `table` | str | yes | - | Target table |
-| `sys_id` | str | update/delete | - | Record sys_id |
-| `data` | str | create/update | - | JSON string of field values (max 1 MiB) |
-| `script_path` | str | no | - | Absolute path to a local script file (max 1 MB, UTF-8) |
-| `script_field` | str | no | - | Override target field for script_path content |
-| `preview` | bool | no | `True` | When true, returns a preview token instead of committing |
+- **Actions:**
+  - `list`: List metadata for all attachments on a record.
+  - `get`: Fetch metadata for a specific attachment by sys_id.
+  - `download`: Download attachment content as base64.
+  - `download_by_name`: Resolve the earliest matching attachment by parent table, record sys_id, and file name, then download it as base64.
+- **Limits:** `list` returns at most 100 attachment records. Upload and download content are limited to 10 MiB.
+- **Example:**
 
-**Per-action requirements:**
+  ```python
+  await attachment(action="list", table="incident", table_sys_id="...")
+  ```
 
-| Action | Required | Forbidden |
-|--------|----------|-----------|
-| `create` | `table`, `data` | `sys_id` |
-| `update` | `table`, `sys_id`, `data` | - |
-| `delete` | `table`, `sys_id` | `data` |
+### `attachment_write`
 
-**Cross-parameter constraints:**
+Dispatcher for attachment mutations. Included in `full` or available as the explicit `attachment_write` custom group. Runtime write gating applies to every action.
 
-- `script_field` without `script_path`: `"script_field requires script_path to be set."`
-- `data` exceeds 1 MiB: `"payload exceeds maximum allowed size of 1 MiB"`
-- Unknown action: `"Unknown action '<value>'. Valid actions: ['create', 'delete', 'update']."`
+- **Actions:**
+  - `upload`: Upload a base64-encoded file.
+  - `delete`: Delete an attachment by sys_id.
+- **Limit:** Upload content is limited to 10 MiB.
 
-**Preview flow:** Response includes `data.preview_token` (TTL 300s, single-use). Pass it to `record_apply` to commit. Updates include a diff of old vs. new values.
+### `investigate`
 
-**Script path errors:**
+Runs pre-defined diagnostic and health check modules.
 
-- Opaque rejection (not found, outside root, symlink, not regular file): `"script_path is not readable or is outside the allowed root"`
-- Config missing: `"script_allowed_root must be configured when using script_path"`
-- XML validation failure: `"XML content is not well-formed: <detail>"`
+- **Actions:**
+  - `run`: Execute a module (e.g., `stale_automations`, `table_health`).
+  - `explain`: Interpret a specific finding from a previous run. Pass the registered investigation `name` and an `element_id` for direct dispatch. If `name` is omitted, the tool tries registered investigations until one can explain the element.
+- **Modules:** `stale_automations`, `deprecated_apis`, `table_health`, `acl_conflicts`, `error_analysis`, `slow_transactions`, `performance_bottlenecks`.
+- **Response metadata:** `run` results and findings include the registered investigation name as provenance. `explain` responses disclose the dispatch mode.
 
-**Example:**
+### `audit`
 
-```json
-{"action": "update", "table": "sys_script_include", "sys_id": "abc123...", "data": "{\"active\": \"true\"}", "preview": false}
-```
+Inspect ServiceNow field-level auditing posture and masked history.
 
----
+- **Purpose:** Resolve whether a `(table, field)` pair is actually audited (walking `super_class` and `sys_dictionary`), survey a table's audit posture, and fetch a masked, date-bounded audit trail for one record.
+- **Availability:** Included in the `full` and `readonly` packages.
+- **Actions:**
+  - `check_field`: Resolve the combined audit verdict for one `(table, field)` pair. Returns the chain-walked dictionary flag, the `no_audit` attribute veto, the table-level flag, and a positive-control count from `sys_audit` within `window_days`.
+  - `check_fields`: Batch variant of `check_field`. Accepts `fields_csv` (max 50) and returns one verdict per field plus a single shared `table_change_count`.
+  - `check_table`: Table-level posture - the table default plus the list of fields whose resolved audit flag differs from that default.
+  - `history`: Masked, date-bounded audit trail for one record. Queries `sys_audit` by `tablename` + `documentkey` and masks sensitive fields via `mask_audit_entry`.
+  - `describe`: Return the action registry without platform I/O.
+- **Key Parameters:**
+  - `action`: One of `check_field`, `check_fields`, `check_table`, `history`, or `describe`.
+  - `table`: Target table name (required for all actions except `describe`).
+  - `field`: Field name (required for `check_field`).
+  - `fields_csv`: Comma-separated field names, max 50 (required for `check_fields`).
+  - `sys_id`: Document sys_id for `history`.
+  - `window_days`: Override the default 90-day window for `sys_audit` queries. Wider windows risk timeouts.
+  - `since`: Explicit ISO date floor for `history` (overrides `window_days`).
+- **Notes:** `sys_audit` is one of the largest tables on the platform; every action that touches it applies a default 90-day window. Responses include the `window_days` actually used and a `window_note` describing it. `no_audit=true` in the `attributes` blob vetoes the boolean `audit` column. The positive-control count distinguishes "no field activity in window" (`audited_but_inactive`) from "audit not configured" (`inconclusive`).
+- **Example:**
 
-## `record_apply`
+  ```python
+  await audit(action="check_field", table="incident", field="state")
+  await audit(action="check_fields", table="incident", fields_csv="state,priority,assigned_to")
+  await audit(action="check_table", table="incident")
+  await audit(action="history", table="incident", sys_id="<sys_id>", window_days=30)
+  ```
 
-Commit a previously previewed write operation.
+### `analysis`
 
-**Packages:** `full`.
+Compose read-only data that otherwise needs several bounded Table API calls. Included in `full` and `readonly`, but not `core_readonly`.
 
-| Name | Type | Required | Default | Description |
-|------|------|----------|---------|-------------|
-| `preview_token` | str | yes | - | Token from `record_write` preview response |
+- `ritm_variables`: Requires one `sc_req_item` `sys_id`. It joins `sc_item_option_mtom`, `sc_item_option`, and `item_option_new`, and returns bounded submitted answers with definition metadata and pagination. Variable names and labels that indicate password, token, secret, credential, API key, or private key cause the answer to be masked. Answers are also conservatively masked when either name or label metadata is unavailable. Reference and List Collector values retain raw sys_ids and have no inferred display value; List Collectors with multiple comma-separated identifiers are marked `multi_value`. A separate bounded, value-free `sc_multi_row_question_answer` query reports MRVS presence in `data.unsupported_features.multi_row_variable_sets`; this metadata does not affect answer entries or pagination. MRVS payload fields are not retrieved or decoded.
+- `journal_history`: Requires `table` and `sys_id`. It reads only dictionary-confirmed `comments`, `work_notes`, and `close_notes` entries from `sys_journal_field`. The query always constrains `name`, `element`, `element_id`, and a date floor. Results use deterministic chronological order and bounded `limit`/`offset` pagination. This is separate from `audit(action="history")`, which reads field changes from `sys_audit`.
+- `describe`: Returns the action registry without platform I/O.
 
-The parameter is `preview_token`, not `token`.
+Required resources are the Table API and read ACLs for the target record, `sys_db_object`, `sys_dictionary`, and the composition tables used by each action. Row ACLs, field ACLs, and journal retention can make results incomplete.
 
-**Notable errors:**
+### `flow`
 
-- Invalid or expired: `"Invalid or expired preview token"`
-- Unknown payload action: `"Unknown preview action: '<action>'"`
+Inspect ServiceNow Flow Designer artifacts from documented Table API records.
 
-Re-runs `check_table_access` and `write_gate` as defense in depth before committing.
+- **Purpose:** Read Flow Designer flows and subflows, including concise integration contracts, triggers, declared inputs/outputs/variables, decoded V2 action and logic configuration, canvas structure, and published snapshot drift.
+- **Availability:** Included in the `full` and `readonly` packages. Custom packages can include it with `MCP_TOOL_PACKAGE=flow,query,describe`.
+- **Actions:**
+  - `contract`: Return an agent-oriented data contract for one flow/subflow. Requires exactly one of `sys_id` or `name`.
+  - `inspect`: Assemble one flow/subflow. Requires exactly one of `sys_id` or `name`.
+  - `find_by_table`: Find flows with a record trigger on `table`. Resolves current snapshot references to canonical flow IDs. Unresolved headers are listed in `unresolved_flow_ids` with `metadata_resolved=false` and `active=null`; they are not confirmed inactive flows.
+  - `decode_values`: Decode a gzip+base64+JSON `values` blob from a `sys_hub_*_v2` row. Requires `value`.
+  - `list_triggers`: List record triggers across flows. Optional filters: `table`, `trigger_type`, `active` (`true`/`false`), `limit`.
+  - `describe`: Return the action registry with names, descriptions, and parameters.
+- **Key Parameters:**
+  - `action`: One of `contract`, `inspect`, `find_by_table`, `decode_values`, `list_triggers`, or `describe`.
+  - `sys_id`: 32-character flow sys_id for `contract` or `inspect`; mutually exclusive with `name`.
+  - `name`: Flow name or `internal_name` for `contract` or `inspect`; must resolve to exactly one flow.
+  - `table`: Target record table for `find_by_table`; optional filter for `list_triggers`.
+  - `trigger_type`: Optional trigger filter for `list_triggers`, such as `record_update`.
+  - `active`: Optional `true`/`false` filter for `list_triggers`.
+  - `value`: Raw compressed `values` field content for `decode_values`.
+  - `limit`: Optional page size for `list_triggers`; defaults to 100 when omitted or `0`.
+  - `sections`: For `inspect` and `contract`, comma-separated sections to return. Empty selects `flow,published_state,structural_summary,warnings`; `*` selects every section.
+  - `section_limit`: Maximum rows or nodes per selected section. The default is 100, capped by `MAX_ROW_LIMIT`.
+- **Examples:**
 
-**Example:**
+  ```python
+  await flow(action="contract", name="Provision Entra ID Group Membership")
+  await flow(action="inspect", sys_id="9e858befc3340f105cf89fcd2b01317d")
+  await flow(
+      action="inspect", name="My Flow", sections="flow,published_state,structural_summary,warnings", section_limit=25
+  )
+  await flow(action="find_by_table", table="incident")
+  await flow(action="decode_values", value="H4sIA...")
+  await flow(action="list_triggers", trigger_type="record_update", active="true", limit=50)
+  await flow(action="describe")
+  ```
 
-```json
-{"preview_token": "a1b2c3d4-e5f6-7890-abcd-ef1234567890"}
-```
+- **`inspect` response highlights:** The default `data` contains only `flow`, `published_state`, `structural_summary`, and `warnings`. Request other sections by name, or pass `sections="*"` for all inspect sections.
+  - `flow`: Flow metadata (`sys_id`, `name`, `internal_name`, `type`, `active`, `description`, `sys_scope`).
+  - `published_state`: `{master_snapshot, latest_snapshot, drift}`. `drift` is `true` when the published snapshot differs from the latest authored snapshot.
+  - `canvas`: Nested V2 tree. Root nodes have an empty `parent_ui_id`; children are sorted by `order`. Each node includes `kind` (`action` or `logic`), `ui_id`, `parent_ui_id`, `order`, `decoded_values`, and recursive `children`.
+  - `warnings`: Returned in the standard response envelope for mixed V1/V2 flows, snapshot drift, IntegrationHub spoke heuristics, or V1 logic that cannot be woven into the V2 canvas tree.
+- **`contract` response highlights:** The default `data` contains only `flow`, `published_state`, `structural_summary`, and `warnings`. Request `inputs`, `outputs`, `variables`, `triggers`, or `steps` as needed, or pass `sections="*"` for all contract sections.
+  - Each action step exposes its action type, configured `inputs`, and a concise `definition` with declared `inputs` and `outputs`. Definition fields include `name`, `label`, `required`, and, when available, `type`, input `default`, and `reference_table`. Each logic step exposes its `conditions`; `output_assignments` are included when stored configuration has them.
+  - Action definitions are read from `sys_hub_action_input` and `sys_hub_action_output`, joined to `sys_hub_action_type_base` through `action_type`. `type` is emitted only when `element_prototype` provides a usable display label. Missing or inaccessible definition schema is reported in contract warnings and the affected action's `definition.limitations`.
+  - Binding `value` is preserved exactly as configured. `data_pills` lists only `{{...}}` references found in that value; the tool does not infer action behavior or resolve a data pill's runtime value.
+  - Contract steps represent V2 nodes only. If V1 actions or logic are present, `warnings` explains that their bindings cannot be reconstructed into ordered contract steps.
+- **Notes:** The tool reads both V1 (`sys_hub_action_instance`, `sys_hub_flow_logic`, `sys_hub_trigger_instance`) and V2 (`sys_hub_action_instance_v2`, `sys_hub_flow_logic_instance_v2`, `sys_hub_trigger_instance_v2`) records. Record-trigger conditions are joined through `sys_flow_record_trigger`. It does not use the undocumented `/api/now/processflow/flow/{sys_id}` endpoint or the opaque `sys_hub_flow_snapshot` compiled cache. A bad per-node `values` blob adds `decode_error` to that node; the rest of `inspect` still succeeds.
+- **Selection metadata:** Successful `inspect` and `contract` responses disclose the selected sections and truncation metadata. Completeness includes bounded dependencies: for example, `warnings` reports saturated action, logic, or trigger probes, and `v1_variable_values` reports when its V1-action probe can omit later values. Below `MAX_ROW_LIMIT`, the continuation tells you to request a larger `section_limit`. At the configured maximum, no further continuation is available through `flow`; the metadata gives the complete direct-query sequence, field projections, and encoded-query filters needed to finish the selected analysis with `query`. Paginate those reads with `limit` and `offset`; normal query safety and row limits still apply.
 
----
+### `resolve_choice`
 
-## `attachment`
+Resolves human-readable labels to underlying ServiceNow values using the `sys_choice` table.
 
-Read attachment metadata and content. This is the read-only half; writes use `attachment_write`.
+- **Key Parameters:**
+  - `table`: Table name.
+  - `field`: Field name.
+  - `label`: Human label (e.g., "In Progress"). If omitted, returns all choices for the field.
+- **Example:**
 
-**Packages:** `full`, `readonly`, `core_readonly`.
+  ```python
+  await resolve_choice(table="incident", field="state", label="New")
+  ```
 
-| Name | Type | Required | Default | Description |
-|------|------|----------|---------|-------------|
-| `action` | str | yes | - | `list`, `get`, `download`, or `download_by_name` |
-| `sys_id` | str | get/download | - | Attachment sys_id |
-| `table` | str | list/download_by_name | - | Parent table name |
-| `table_sys_id` | str | list/download_by_name | - | Parent record sys_id |
-| `file_name` | str | download_by_name | - | Attachment file name |
+### `service_catalog`
 
-**Per-action requirements:**
+Unified dispatcher for Service Catalog operations.
 
-| Action | Required params | Purpose |
-|--------|----------------|---------|
-| `list` | `table`, `table_sys_id` | List attachments for a parent record |
-| `get` | `sys_id` | Get metadata for one attachment |
-| `download` | `sys_id` | Download content (base64 in `data.content_base64`) |
-| `download_by_name` | `table`, `table_sys_id`, `file_name` | Resolve by name then download |
+Optional filters `text`, `catalog`, and `category` default to null. Omitted, null, and empty filters are not sent to ServiceNow; limits and zero offsets are preserved.
 
-**Notable errors:**
+- **Actions:** `catalogs_list`, `catalog_get`, `categories_list`, `category_get`, `items_list`, `item_get`, `item_variables`, `order_now`, `add_to_cart`, `cart_get`, `cart_submit`, `cart_checkout`.
+- **Example:**
 
-- Unknown action: `"Unknown action '<value>'. Valid actions: ['download', 'download_by_name', 'get', 'list']."`
-- Not found (download_by_name): `"Attachment '<file_name>' was not found for table '<table>' and record '<table_sys_id>'"`
+  ```python
+  await service_catalog(action="items_list", text="laptop")
+  ```
 
-**Example:**
+### `code_search`
 
-```json
-{"action": "download", "sys_id": "abc123def456..."}
-```
+Search ServiceNow script-bearing artifacts through the Code Search API.
 
----
+- **Actions:**
+  - `search`: Search for a required `term`, optionally restricted to `table` and `search_group`.
+  - `list_tables`: List tables covered by the selected Code Search group.
+  - `describe`: Return the action registry without platform I/O.
+- **Key Parameters:** `limit` defaults to 20 and is capped by `MAX_ROW_LIMIT`. Set `extended_matching=true` to request additional context fields.
+- **Example:**
 
-## `attachment_write`
-
-Upload or delete attachments. Disjoint action enum from `attachment` (read). Write-gated in production.
-
-**Packages:** `full`, `readonly`, `core_readonly` (write actions blocked at runtime by `write_gate` in production).
-
-| Name | Type | Required | Default | Description |
-|------|------|----------|---------|-------------|
-| `action` | str | yes | - | `upload` or `delete` |
-| `table` | str | upload | - | Parent table name |
-| `table_sys_id` | str | upload | - | Parent record sys_id |
-| `file_name` | str | upload | - | File name for the attachment |
-| `content_base64` | str | upload | - | Base64-encoded file content |
-| `content_type` | str | no | `"application/octet-stream"` | MIME type |
-| `sys_id` | str | delete | - | Attachment sys_id to delete |
-
-**Per-action requirements:**
-
-| Action | Required params | Purpose |
-|--------|----------------|---------|
-| `upload` | `table`, `table_sys_id`, `file_name`, `content_base64` | Attach file to a record (max 10 MB decoded) |
-| `delete` | `sys_id` | Delete an attachment |
-
-**Notable errors:**
-
-- Size exceeded: `"Attachment <operation> size <N> bytes exceeds the maximum supported size of 10485760 bytes"`
-- Bad base64: `"Invalid base64 content"`
-
-**Example:**
-
-```json
-{"action": "upload", "table": "incident", "table_sys_id": "abc123...", "file_name": "notes.txt", "content_base64": "SGVsbG8gV29ybGQ="}
-```
-
----
-
-## `investigate`
-
-Run predefined investigation playbooks, explain findings, or discover available investigations.
-
-**Packages:** `full`, `readonly`.
-
-| Name | Type | Required | Default | Description |
-|------|------|----------|---------|-------------|
-| `action` | str | yes | - | `run`, `explain`, or `describe` |
-| `name` | str | run/describe | - | Investigation name |
-| `params` | str | no | `"{}"` | JSON string of run parameters |
-| `element_id` | str | explain | - | `table:sys_id` identifier of a finding |
-
-The investigation identifier parameter is `name`, not `investigation`.
-
-**Per-action requirements:**
-
-| Action | Required params | Purpose |
-|--------|----------------|---------|
-| `run` | `name` | Execute a named investigation |
-| `explain` | `element_id` | Explain a finding (trial-dispatches across all modules) |
-| `describe` | _(optional `name`)_ | List all investigations, or describe one by name |
-
-**Available investigations:** `acl_conflicts`, `deprecated_apis`, `error_analysis`, `performance_bottlenecks`, `slow_transactions`, `stale_automations`, `table_health`.
-
-**Notable errors:**
-
-- Unknown action: `"Unknown action '<value>'. Expected one of: ['describe', 'explain', 'run']."`
-- Unknown investigation: `"Unknown investigation '<name>'. Available: <comma-separated list>"`
-- Bad element_id: `"element_id must be in 'table:sys_id' format"`
-
-**Example:**
-
-```json
-{"action": "run", "name": "stale_automations", "params": "{\"stale_days\": 60, \"limit\": 10}"}
-```
+  ```python
+  await code_search(action="search", term="validate priority", table="sys_script")
+  ```
 
 ---
-
-## `resolve_choice`
-
-Map a human-readable choice label to its platform value, or list all choices for a field.
-
-**Packages:** `full`, `readonly`.
-
-| Name | Type | Required | Default | Description |
-|------|------|----------|---------|-------------|
-| `table` | str | yes | - | Table name |
-| `field` | str | yes | - | Field name |
-| `label` | str | no | `""` | Label to resolve; empty returns the full mapping |
-
-When `label` is empty, returns `data.choices` (full `{label: value}` map). When set, returns `data.value`.
-
-**Notable errors:**
-
-- Registry unavailable: `"ChoiceRegistry not configured."`
-- Unresolved warning: `"resolve_choice: '<field>=<label>' did not resolve via ChoiceRegistry; returning the label verbatim as the value."`
-
-**Example:**
-
-```json
-{"table": "incident", "field": "state", "label": "in_progress"}
-```
-
----
-
-## `service_catalog`
-
-Service Catalog operations - browse catalogs, items, and place orders.
-
-**Packages:** `full`.
-
-| Name | Type | Required | Default | Description |
-|------|------|----------|---------|-------------|
-| `action` | str | yes | - | See action table below |
-| `sys_id` | str | varies | - | Catalog/category/item sys_id |
-| `item_sys_id` | str | order_now/add_to_cart | - | Item to order |
-| `catalog_sys_id` | str | categories_list | - | Parent catalog |
-| `catalog` | str | no | - | Filter items_list by catalog |
-| `category` | str | no | - | Filter items_list by category |
-| `text` | str | no | - | Search text |
-| `variables` | str | no | - | JSON object of form variables |
-| `limit` | int | no | `20` | Max results |
-| `offset` | int | no | `0` | Pagination offset |
-| `top_level_only` | bool | no | `False` | Top-level categories only |
-
-**Actions:**
-
-| Action | Required params | Write-gated |
-|--------|----------------|-------------|
-| `catalogs_list` | - | no |
-| `catalog_get` | `sys_id` | no |
-| `categories_list` | `catalog_sys_id` | no |
-| `category_get` | `sys_id` | no |
-| `items_list` | - | no |
-| `item_get` | `sys_id` | no |
-| `item_variables` | `sys_id` | no |
-| `order_now` | `item_sys_id` | yes (`sc_req_item`) |
-| `add_to_cart` | `item_sys_id` | yes (`sc_cart_item`) |
-| `cart_get` | - | no |
-| `cart_submit` | - | yes (`sc_request`) |
-| `cart_checkout` | - | yes (`sc_request`) |
-
-**Notable errors:**
-
-- Unknown action: `"Unknown action '<value>'. Valid actions: [<sorted list>]."`
-
-**Example:**
-
-```json
-{"action": "item_get", "sys_id": "abc123def456..."}
-```
-
----
-
-## `build_query`
-
-Stateless helper that builds a ServiceNow encoded query string from structured conditions. Pass the result to `query`.
-
-**Packages:** `full` only.
-
-| Name | Type | Required | Default | Description |
-|------|------|----------|---------|-------------|
-| `conditions` | str | yes | - | JSON array of condition objects (max 256 KiB) |
-
-Each condition object requires `operator` (str) and `field` (str, except for `new_query`). Additional keys vary by operator family.
-
-**Operator families:**
-
-- Unary: `is_empty`, `is_not_empty`, `anything`, `empty_string`, `val_changes`
-- Binary: `equals`, `not_equals`, `greater_than`, `contains`, `starts_with`, `like`, etc.
-- Time: `hours_ago`, `minutes_ago`, `days_ago`, `older_than_days`
-- List: `in_list`, `not_in_list`
-- Field comparison: `gt_field`, `lt_field`, `same_as`, `not_same_as`, etc.
-- OR: `or_equals`, `or_starts_with`
-- Special: `between`, `datepart`, `new_query`, `rl_query`, `order_by`
-
-**Notable errors:**
-
-- Size exceeded: `"conditions exceeds maximum size of 262144 bytes"`
-- Bad JSON: `"Invalid JSON: <detail>"`
-- Not array: `"conditions must be a JSON array"`
-- Bad element: `"conditions[<idx>] must be a JSON object, got <type>"`
-
-**Returns:** `data.query` - the encoded query string.
-
-**Example:**
-
-```json
-{"conditions": "[{\"operator\": \"equals\", \"field\": \"priority\", \"value\": \"1\"}, {\"operator\": \"order_by\", \"field\": \"sys_created_on\", \"descending\": true}]"}
-```
-
----
-
-## `audit`
-
-Inspect audit configuration and retrieve audit trail history. Read-only.
-
-**Packages:** `full`, `readonly`.
-
-| Name | Type | Required | Default | Description |
-|------|------|----------|---------|-------------|
-| `action` | str | yes | - | `check_field`, `check_fields`, `check_table`, `history`, or `describe` |
-| `table` | str | most actions | - | Table name |
-| `field` | str | check_field | - | Field name |
-| `fields_csv` | str | check_fields | - | Comma-separated fields (max 50) |
-| `sys_id` | str | history | - | Record sys_id |
-| `since` | str | no | - | `YYYY-MM-DD` cutoff (overrides window_days) |
-| `window_days` | int | no | `0` (uses default 90) | Audit window in days |
-| `limit` | int | no | `0` (uses max_row_limit) | Row cap for history |
-
-**Per-action requirements:**
-
-| Action | Required params | Purpose |
-|--------|----------------|---------|
-| `check_field` | `table`, `field` | Resolve audit verdict for one (table, field) pair |
-| `check_fields` | `table`, `fields_csv` | Batch verdict (max 50 fields per call) |
-| `check_table` | `table` | Table-level posture + field overrides |
-| `history` | `table`, `sys_id` | Masked audit trail (date-bounded) |
-| `describe` | - | Return action registry |
-
-**Verdict values:** `audited`, `not_audited_field_flag`, `not_audited_table_flag`, `audited_but_inactive`, `inconclusive`.
-
-**Notable errors:**
-
-- Empty fields_csv: `"fields_csv must list at least one field."`
-- Too many fields: `"At most 50 fields per check_fields call (got <N>)."`
-
-`sys_audit` is one of the largest platform tables. The default 90-day window exists for performance - widen with care.
-
-**Example:**
-
-```json
-{"action": "check_field", "table": "incident", "field": "state"}
-```
-
----
-
-## `flow`
-
-Read-only Flow Designer inspection.
-
-**Packages:** `full`, `readonly`.
-
-| Name | Type | Required | Default | Description |
-|------|------|----------|---------|-------------|
-| `action` | str | yes | - | `inspect`, `find_by_table`, `decode_values`, `list_triggers`, or `describe` |
-| `sys_id` | str | inspect | - | Flow sys_id (mutually exclusive with `name`) |
-| `name` | str | inspect | - | Flow name (mutually exclusive with `sys_id`) |
-| `value` | str | decode_values | - | gzip+base64+JSON blob to decode |
-| `table` | str | find_by_table | - | Target table |
-| `trigger_type` | str | no | - | Filter for list_triggers |
-| `active` | str | no | - | Must be `""`, `"true"`, or `"false"` |
-| `limit` | int | no | `0` (default 100) | Row cap for list_triggers |
-
-**Per-action requirements:**
-
-| Action | Required params | Purpose |
-|--------|----------------|---------|
-| `inspect` | exactly one of `sys_id` or `name` | Full flow assembly: header, triggers, I/O, canvas tree, snapshot drift |
-| `find_by_table` | `table` | Find flows with record triggers on a table |
-| `decode_values` | `value` | Stateless decode of a V2 values blob |
-| `list_triggers` | _(all optional)_ | List V1+V2 triggers with optional filters |
-| `describe` | - | Return action registry |
-
-**`active` parameter constraint:** Must be `""`, `"true"`, or `"false"`. Any other value: `"'active' must be 'true', 'false', or '' (got '<value>')."`
-
-**Notable errors (inspect):**
-
-- Both sys_id and name: `"Provide exactly one of sys_id or name (not both)."`
-- Neither: `"Either sys_id or name is required."`
-- Name ambiguous: `"Name '<name>' is ambiguous (<N> flows match); pass sys_id instead."`
-- Not found by name: `"No flow found with name '<name>'."`
-- Not found by sys_id: `"Flow <sys_id> not found."`
-
-**Deliberately excluded:** `/api/now/processflow/*` endpoints (undocumented) and `sys_hub_flow_snapshot` (opaque compiled cache).
-
-**Example:**
-
-```json
-{"action": "inspect", "name": "My Incident Flow"}
-```
